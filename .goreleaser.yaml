@@ -1,0 +1,62 @@
+version: 2
+
+project_name: cake-proxy
+
+before:
+  hooks:
+    - go mod tidy -diff
+
+builds:
+  - id: cake-proxy
+    main: ./cmd/cake-proxy
+    binary: cake-proxy
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/travisennis/cake-proxy/internal/version.Version={{ .Version }}
+
+archives:
+  - id: cake-proxy
+    ids:
+      - cake-proxy
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- .Version }}_
+      {{- .Os }}_
+      {{- .Arch }}
+    formats:
+      - tar.gz
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: "checksums.txt"
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  use: git
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^chore:"
+
+release:
+  github:
+    owner: travisennis
+    name: cake-proxy
+  footer: |
+    **Install:** download the archive for your OS and architecture, verify it
+    against `checksums.txt`, then place `cake-proxy` on your `PATH`. With Go:
+    `go install github.com/travisennis/cake-proxy/cmd/cake-proxy@{{ .Tag }}`.

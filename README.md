@@ -26,6 +26,36 @@ cake-proxy \
 
 Open <http://127.0.0.1:8787/> to inspect requests as they arrive.
 
+## Install
+
+Prebuilt binaries are published on the
+[releases page](https://github.com/travisennis/cake-proxy/releases). Each `v*`
+release ships macOS and Linux archives for `amd64` and `arm64`, plus
+`checksums.txt`.
+
+```bash
+version=v0.1.0
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+arch=$(uname -m)
+[ "$arch" = x86_64 ] && arch=amd64
+[ "$arch" = aarch64 ] && arch=arm64
+base="https://github.com/travisennis/cake-proxy/releases/download/$version"
+archive="cake-proxy_${version#v}_${os}_${arch}.tar.gz"
+curl -fsSLO "$base/$archive"
+curl -fsSLO "$base/checksums.txt"
+grep -F "  $archive" checksums.txt | shasum -a 256 -c -   # macOS
+# Linux: grep -F "  $archive" checksums.txt | sha256sum -c -
+mkdir -p "$HOME/.local/bin"
+tar -xzf "$archive"
+install -m 755 cake-proxy "$HOME/.local/bin/cake-proxy"
+```
+
+With Go:
+
+```bash
+go install github.com/travisennis/cake-proxy/cmd/cake-proxy@v0.1.0
+```
+
 ## What the inspector shows
 
 - one row per request, newest first, with status, API, model, token usage, and
@@ -119,6 +149,7 @@ just ci          # gofmt, vet, tests, JS syntax, build, version
 just test-race
 just build
 just install     # go install into GOBIN
+just release-check  # goreleaser check and snapshot build (requires goreleaser)
 ```
 
 Source layout:

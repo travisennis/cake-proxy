@@ -9,11 +9,11 @@ hooks:
     @echo "Installed .githooks (commit-msg)."
 
 build:
-    mkdir -p dist
-    go build -trimpath -o dist/cake-proxy ./cmd/cake-proxy
+    mkdir -p bin
+    go build -trimpath -o bin/cake-proxy ./cmd/cake-proxy
 
 version-check: build
-    ./dist/cake-proxy -version | grep -q '^revision '
+    ./bin/cake-proxy -version | grep -q '^revision '
 
 install:
     go install -trimpath ./cmd/cake-proxy
@@ -32,6 +32,10 @@ fmt-check:
 
 vet:
     go vet ./...
+
+release-check:
+    goreleaser check
+    goreleaser release --snapshot --clean --skip publish
 
 js-check:
     @if command -v node >/dev/null 2>&1; then \
