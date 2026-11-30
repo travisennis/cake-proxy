@@ -129,3 +129,7 @@ Source layout:
 - `internal/openai` — usage/model/output-text extraction for both APIs
 - `internal/sse` — incremental server-sent event parser
 - `internal/web` — embedded inspector UI and JSON API
+
+## License
+
+MIT. See [LICENSE](LICENSE).
