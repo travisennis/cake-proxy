@@ -29,13 +29,17 @@ tools, transform prompts, or retry requests.
    `Authorization` replacement is prefixed with `Bearer `, other headers get
    the raw value.
 7. The upstream response status and headers are copied back. SSE responses
-   have `Content-Length` removed.
-8. Bytes are relayed as they arrive. SSE chunks are fed to an incremental
-   parser and flushed immediately. Every parsed event updates an incremental
-   analyzer before the retention decision; the relay keeps a capped copy of
-   the body plus capped parsed events.
+   have `Content-Length` removed. Status and headers are recorded as soon as
+   they arrive so the inspector can show an in-flight response.
+8. Bytes are relayed as they arrive. A body that is not labeled SSE is copied
+   immediately while a bounded 64 KiB prefix is inspected; a leading comment or
+   SSE field switches to live parsing without waiting for EOF. SSE chunks are
+   fed to an incremental parser and flushed immediately. Every parsed event
+   updates an incremental analyzer before the retention decision; the relay
+   keeps a capped copy of the body plus capped parsed events.
 9. On completion the record is summarized (model, usage, finish reason, output
-   text), marked `complete`, `canceled`, or `error`, and written to disk.
+   text, timing, terminal signal), marked `complete`, `canceled`, or `error`,
+   and written to disk.
 
 ## Credentials
 
@@ -60,18 +64,22 @@ bodies are stored verbatim; the UI and API are loopback-only.
 ## Streaming
 
 The relay loop is deliberately simple: `Read` → append to the bounded capture
-buffer → feed the SSE parser when the content type is `text/event-stream` →
-`Write` → `Flush`. Client write errors stop the relay and mark the record
-`canceled`. A response relayed through upstream EOF stays `complete` even when
-the client closes the connection right after reading it; that close cancels the
-request context, but `canceled` means the relay stopped before the response was
-delivered. A read error after the status is sent is recorded but cannot change
-the response.
+buffer → feed the SSE parser when the body is known to be a stream → `Write` →
+`Flush` while the body is streaming or still undecided. Client write errors stop
+the relay and mark the record `canceled`. A response relayed through upstream
+EOF stays `complete` even when the client closes the connection right after
+reading it; that close cancels the request context, but `canceled` means the
+relay stopped before the response was delivered. A read error after the status
+is sent is recorded but cannot change the response.
 
-Some providers label an SSE body as `application/json`. If a non-SSE capture
-starts with `data:` or `event:`, the proxy parses it as SSE after the fact,
-stores the events, and marks the record as streamed. This mirrors Cake's own
-fallback body sniffing.
+Some providers label an SSE body as `application/json`. The relay keeps a
+bounded prefix while copying that body through. A leading comment line
+(heartbeat) or an SSE field (`data:`, `event:`, `id:`, or `retry:`) switches to
+the live parser, even when the field is split across reads. Bytes already sent
+are replayed into the parser, so the inspector sees the first event while the
+upstream is still paused. If the prefix cannot be decided before the 64 KiB
+limit, the existing captured-body fallback still recognizes SSE at EOF. A JSON
+body or JSON error body stays a non-stream record.
 
 Every parsed event reaches an incremental analyzer before retention, so the
 final model, usage, finish reason, and output text are recorded even after the
@@ -82,6 +90,15 @@ the client, and the omission is counted in the record. The parser never buffers
 more than the current frame budget, so an individual unfinished event cannot
 grow without bound.
 
+The record keeps `headers_ms`, `ttfb_ms` (first body byte), `first_output_ms`
+(first meaningful text or tool delta), and `longest_gap_ms` (between parsed
+events). `terminal_expected` names the endpoint's clean terminal signal
+(`[DONE]` for Chat Completions, `response.completed` for Responses) and
+`terminal_event` records what arrived; the Responses incomplete and failed
+events count as terminal. A clean EOF with no terminal event leaves `state`
+complete, the HTTP status and provider finish reason unchanged, and the missing
+terminal visible.
+
 ## Record schema
 
 One JSON file per finished exchange at `<data-dir>/exchanges/<id>.json`. The
@@ -90,7 +107,9 @@ top-level fields:
 | Field | Meaning |
 | --- | --- |
 | `id` | UTC timestamp plus a random suffix; also the file name |
-| `started_at`, `completed_at`, `duration_ms`, `ttfb_ms` | timing |
+| `started_at`, `completed_at`, `duration_ms` | overall timing |
+| `headers_ms`, `ttfb_ms`, `first_output_ms`, `longest_gap_ms` | request-start to response headers, first body byte, first meaningful streamed output, and longest gap between parsed events |
+| `terminal_expected`, `terminal_event` | the endpoint's expected clean terminal signal and the one observed |
 | `state` | `in_flight`, `complete`, `canceled`, `error`, `interrupted` |
 | `method`, `path`, `query`, `upstream_url` | routing |
 | `api` | `chat_completions`, `responses`, or `other` |
@@ -142,15 +161,18 @@ authentication, so it is only appropriate on a trusted network.
 - `internal/sse`: chunk boundaries, CRLF, multi-line data, comments, flush,
   and omitting an oversized frame through its event boundary.
 - `internal/openai`: sample bodies and event sequences for both APIs, plus the
-  bounded incremental stream summary.
+  bounded incremental stream summary, meaningful-output detection, and terminal
+  signal names.
 - `internal/capture`: lifecycle, persistence, interrupted records, retention,
-  redaction, and omitted-event counts.
+  redaction, omitted-event counts, and live response/timing fields.
 - `internal/proxy`: path mapping, header and credential handling, verbatim
   relay, incremental SSE delivery (the test blocks the upstream until the
-  client has read the first event), error pass-through, oversize rejection,
-  redirect pass-through, query redaction, malformed-query omission,
-  transport-error URL redaction, the configured credential header, the stream
-  event cap boundary, and an omitted oversized frame followed by a terminal
-  event.
+  client has read the first event), early recognition of a mislabeled stream
+  from a split prefix and a leading heartbeat, tool-delta timing, terminal
+  detection, ordinary JSON and JSON errors, client cancellation, error
+  pass-through, oversize rejection, redirect pass-through, query redaction,
+  malformed-query omission, transport-error URL redaction, the configured
+  credential header, the stream event cap boundary, and an omitted oversized
+  frame followed by a terminal event.
 - `internal/web`: index/assets, config, list/detail, clear, 404.
 - `cmd/cake-proxy`: listen validation and public base formatting.

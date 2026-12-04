@@ -45,6 +45,7 @@ type Proxy struct {
 	log       *slog.Logger
 	openCode  bool
 	warnOnce  sync.Once
+	now       func() time.Time
 }
 
 // New validates opts and builds the relay.
@@ -106,6 +107,7 @@ func New(opts Options) (*Proxy, error) {
 		maxBody:  opts.MaxBodyBytes,
 		log:      logger,
 		openCode: isOpenCodeHost(upstream.Hostname()),
+		now:      time.Now,
 	}, nil
 }
 
@@ -180,7 +182,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	start := time.Now()
+	start := p.now()
 	response, err := p.client.Do(upstreamRequest)
 	if err != nil {
 		status := http.StatusBadGateway
@@ -194,25 +196,30 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer response.Body.Close()
 
+	headersAfter := p.now().Sub(start)
 	contentType := response.Header.Get("Content-Type")
 	isSSE := strings.HasPrefix(strings.ToLower(contentType), "text/event-stream")
 	copyResponseHeaders(w.Header(), response.Header, isSSE)
 	w.Header().Set("X-Cake-Proxy-Exchange", exchangeID)
 	w.WriteHeader(response.StatusCode)
+	p.store.ResponseStarted(exchangeID, response.StatusCode, capture.RedactHeaders(response.Header, p.keyHeader), isSSE, headersAfter)
 
-	timed := &firstByteReader{reader: response.Body, start: start}
-	relay := p.relay(w, timed, isSSE, exchangeID, api, r.Context())
+	timed := &firstByteReader{reader: response.Body, start: start, now: p.now, onFirst: func(elapsed time.Duration) {
+		p.store.FirstByte(exchangeID, elapsed)
+	}}
+	relay := p.relay(w, timed, isSSE, exchangeID, api, r.Context(), start)
 
 	var responseBody capture.Body
 	analysis := relay.analysis
-	if !isSSE {
-		if looksLikeSSE(relay.captured) {
-			isSSE = true
-			analysis = p.captureEvents(api, exchangeID, relay.captured)
-		} else {
-			responseBody = capture.FromBytes(relay.captured)
-			analysis = openai.Analyze(api, responseBody, nil)
-		}
+	if relay.streaming {
+		isSSE = true
+	} else if looksLikeSSE(relay.captured) {
+		isSSE = true
+		p.store.MarkStreaming(exchangeID)
+		analysis, relay.stream = p.captureEvents(api, exchangeID, relay.captured)
+	} else {
+		responseBody = capture.FromBytes(relay.captured)
+		analysis = openai.Analyze(api, responseBody, nil)
 	}
 	if analysis.Model == "" {
 		analysis.Model = model
@@ -239,18 +246,23 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p.store.Finish(exchangeID, capture.Finish{
-		State:           state,
-		Status:          response.StatusCode,
-		ResponseHeaders: capture.RedactHeaders(response.Header, p.keyHeader),
-		ResponseBody:    responseBody,
-		BodyTruncated:   relay.truncated,
-		Model:           analysis.Model,
-		FinishReason:    analysis.FinishReason,
-		OutputText:      analysis.OutputText,
-		Usage:           analysis.Usage,
-		Stream:          isSSE,
-		TTFB:            timed.first,
-		Error:           recordError,
+		State:            state,
+		Status:           response.StatusCode,
+		ResponseHeaders:  capture.RedactHeaders(response.Header, p.keyHeader),
+		ResponseBody:     responseBody,
+		BodyTruncated:    relay.truncated,
+		Model:            analysis.Model,
+		FinishReason:     analysis.FinishReason,
+		OutputText:       analysis.OutputText,
+		Usage:            analysis.Usage,
+		Stream:           isSSE,
+		Headers:          headersAfter,
+		TTFB:             timed.first,
+		FirstOutput:      relay.stream.firstOutput,
+		LongestGap:       relay.stream.longestGap,
+		TerminalExpected: relay.stream.terminalExpected,
+		TerminalEvent:    relay.stream.terminalEvent,
+		Error:            recordError,
 	})
 }
 
@@ -263,13 +275,26 @@ func (p *Proxy) finishError(id string, status int, message string) {
 	})
 }
 
+type streamStats struct {
+	firstOutput      time.Duration
+	longestGap       time.Duration
+	terminalExpected string
+	terminalEvent    string
+}
+
 type relayResult struct {
 	captured  []byte
 	truncated bool
 	analysis  openai.Analysis
 	writeErr  error
 	readErr   error
+	streaming bool
+	stream    streamStats
 }
+
+// maxSSESniffBytes bounds the prefix copied while deciding whether a body
+// that was not labeled text/event-stream is actually SSE.
+const maxSSESniffBytes = 64 << 10
 
 // streamCapture observes every parsed event, summarizes the whole stream, and
 // retains events within the capture budget. The analyzer still sees events
@@ -277,6 +302,7 @@ type relayResult struct {
 type streamCapture struct {
 	store     *capture.Store
 	id        string
+	api       string
 	analyzer  *openai.StreamAnalyzer
 	maxEvents int
 	maxBytes  int
@@ -284,21 +310,58 @@ type streamCapture struct {
 	bytes     int
 	omitted   int
 	reported  int
+
+	start            time.Time
+	now              func() time.Time
+	timing           bool
+	seenEvent        bool
+	lastEvent        time.Time
+	longestGap       time.Duration
+	hasOutput        bool
+	firstOutput      time.Duration
+	terminalExpected string
+	terminalEvent    string
 }
 
-func newStreamCapture(api string, store *capture.Store, id string) *streamCapture {
+func newStreamCapture(api string, store *capture.Store, id string, start time.Time, now func() time.Time, timing bool) *streamCapture {
+	if now == nil {
+		now = time.Now
+	}
 	return &streamCapture{
-		store:     store,
-		id:        id,
-		analyzer:  openai.NewStreamAnalyzer(api),
-		maxEvents: capture.MaxEvents,
-		maxBytes:  capture.MaxRetainedEventBytes,
+		store:            store,
+		id:               id,
+		api:              api,
+		analyzer:         openai.NewStreamAnalyzer(api),
+		maxEvents:        capture.MaxEvents,
+		maxBytes:         capture.MaxRetainedEventBytes,
+		start:            start,
+		now:              now,
+		timing:           timing,
+		terminalExpected: openai.TerminalSignal(api),
 	}
 }
 
 func (c *streamCapture) observe(event sse.Event) {
+	var now time.Time
+	if c.timing {
+		now = c.now()
+		if c.seenEvent {
+			if gap := now.Sub(c.lastEvent); gap > c.longestGap {
+				c.longestGap = gap
+			}
+		}
+		c.seenEvent = true
+		c.lastEvent = now
+	}
+
 	converted := convertEvent(event)
-	c.analyzer.Observe(converted)
+	if c.terminalEvent == "" {
+		c.terminalEvent = openai.ObservedTerminal(c.api, converted)
+	}
+	if c.analyzer.Observe(converted) && c.timing && !c.hasOutput {
+		c.firstOutput = now.Sub(c.start)
+		c.hasOutput = true
+	}
 
 	size := len(event.Name) + len(event.Data)
 	if c.retained >= c.maxEvents || c.bytes+size > c.maxBytes {
@@ -329,23 +392,39 @@ func (c *streamCapture) analysis() openai.Analysis {
 	return c.analyzer.Analysis()
 }
 
+func (c *streamCapture) stats() streamStats {
+	return streamStats{
+		firstOutput:      c.firstOutput,
+		longestGap:       c.longestGap,
+		terminalExpected: c.terminalExpected,
+		terminalEvent:    c.terminalEvent,
+	}
+}
+
 // relay copies provider bytes to the client, flushing each chunk for SSE, and
-// keeps a bounded copy for inspection. It must never buffer a stream.
-func (p *Proxy) relay(w http.ResponseWriter, reader io.Reader, isSSE bool, id, api string, ctx context.Context) relayResult {
+// keeps a bounded copy for inspection. It must never buffer a stream. A body
+// that was not labeled SSE is copied through immediately while a bounded
+// prefix is inspected; once it looks like SSE, the same bytes are replayed
+// into the live parser and the store.
+func (p *Proxy) relay(w http.ResponseWriter, reader io.Reader, isSSE bool, id, api string, ctx context.Context, start time.Time) relayResult {
 	flusher, canFlush := w.(http.Flusher)
 	buffer := make([]byte, 32*1024)
 	var captured bytes.Buffer
 	var parser *sse.Parser
 	var stream *streamCapture
-	if isSSE {
+	streaming := isSSE
+	decided := isSSE
+	var sniff []byte
+	if streaming {
 		parser = sse.New(capture.MaxEventBytes)
-		stream = newStreamCapture(api, p.store, id)
+		stream = newStreamCapture(api, p.store, id, start, p.now, true)
 	}
 	var result relayResult
 
 	for {
 		n, err := reader.Read(buffer)
 		if n > 0 {
+			chunk := buffer[:n]
 			if !result.truncated {
 				remaining := p.maxBody - int64(captured.Len())
 				if remaining <= 0 {
@@ -356,19 +435,53 @@ func (p *Proxy) relay(w http.ResponseWriter, reader io.Reader, isSSE bool, id, a
 						take = remaining
 						result.truncated = true
 					}
-					captured.Write(buffer[:take])
+					captured.Write(chunk[:take])
 				}
 			}
-			if isSSE {
-				stream.addOmitted(parser.Feed(buffer[:n], stream.observe))
+
+			if !decided {
+				var extra []byte
+				if room := maxSSESniffBytes - len(sniff); room > 0 {
+					take := len(chunk)
+					if take > room {
+						take = room
+					}
+					sniff = append(sniff, chunk[:take]...)
+					extra = chunk[take:]
+				} else {
+					extra = chunk
+				}
+
+				decision := sseSniffDecision(sniff)
+				if decision == sseSniffUnknown && len(sniff) >= maxSSESniffBytes {
+					decision = sseSniffBody
+				}
+				switch decision {
+				case sseSniffStream:
+					streaming = true
+					decided = true
+					parser = sse.New(capture.MaxEventBytes)
+					stream = newStreamCapture(api, p.store, id, start, p.now, true)
+					p.store.MarkStreaming(id)
+					stream.addOmitted(parser.Feed(sniff, stream.observe))
+					if len(extra) > 0 {
+						stream.addOmitted(parser.Feed(extra, stream.observe))
+					}
+					stream.flushOmitted()
+				case sseSniffBody:
+					decided = true
+				}
+			} else if streaming {
+				stream.addOmitted(parser.Feed(chunk, stream.observe))
 				stream.flushOmitted()
 			}
-			if _, writeErr := w.Write(buffer[:n]); writeErr != nil {
+
+			if _, writeErr := w.Write(chunk); writeErr != nil {
 				result.writeErr = writeErr
 				result.readErr = writeErr
 				break
 			}
-			if isSSE && canFlush {
+			if (streaming || !decided) && canFlush {
 				flusher.Flush()
 			}
 		}
@@ -381,25 +494,78 @@ func (p *Proxy) relay(w http.ResponseWriter, reader io.Reader, isSSE bool, id, a
 			break
 		}
 	}
-	if isSSE {
+	if streaming {
 		parser.Flush(stream.observe)
 		stream.flushOmitted()
 		result.analysis = stream.analysis()
+		result.stream = stream.stats()
 	}
+	result.streaming = streaming
 	result.captured = captured.Bytes()
 	return result
 }
 
-// captureEvents parses a body that was labeled JSON but looks like SSE. It
-// replays the captured bytes through the same bounded parser, event budget,
-// and incremental analyzer as a labeled stream.
-func (p *Proxy) captureEvents(api, id string, raw []byte) openai.Analysis {
-	stream := newStreamCapture(api, p.store, id)
+// captureEvents parses a body that was labeled JSON but still reaches the
+// fallback path. It replays the captured bytes through the same bounded
+// parser, event budget, analyzer, and terminal detection. Replayed events have
+// no truthful arrival timing, so only terminal and summary fields are used.
+func (p *Proxy) captureEvents(api, id string, raw []byte) (openai.Analysis, streamStats) {
+	stream := newStreamCapture(api, p.store, id, time.Time{}, nil, false)
 	parser := sse.New(capture.MaxEventBytes)
 	stream.addOmitted(parser.Feed(raw, stream.observe))
 	parser.Flush(stream.observe)
 	stream.flushOmitted()
-	return stream.analysis()
+	return stream.analysis(), stream.stats()
+}
+
+// sseSniff is the result of inspecting a bounded prefix of an unlabeled body.
+type sseSniff int
+
+const (
+	sseSniffUnknown sseSniff = iota
+	sseSniffBody
+	sseSniffStream
+)
+
+var sseFields = []string{"data", "event", "id", "retry"}
+
+// sseSniffDecision recognizes an SSE field or a leading comment line. It
+// returns unknown while the prefix could still become one of those forms.
+func sseSniffDecision(prefix []byte) sseSniff {
+	trimmed := trimSSEPrefix(prefix)
+	if len(trimmed) == 0 {
+		return sseSniffUnknown
+	}
+	if trimmed[0] == ':' {
+		return sseSniffStream
+	}
+	for _, field := range sseFields {
+		name := []byte(field)
+		if len(trimmed) <= len(name) && bytes.HasPrefix(name, trimmed) {
+			return sseSniffUnknown
+		}
+		if bytes.HasPrefix(trimmed, name) {
+			rest := trimmed[len(name):]
+			if len(rest) == 0 {
+				return sseSniffUnknown
+			}
+			if rest[0] == ':' || rest[0] == '\n' || rest[0] == '\r' {
+				return sseSniffStream
+			}
+			return sseSniffBody
+		}
+	}
+	return sseSniffBody
+}
+
+func trimSSEPrefix(raw []byte) []byte {
+	bom := []byte{0xef, 0xbb, 0xbf}
+	if bytes.HasPrefix(raw, bom) {
+		raw = raw[len(bom):]
+	} else if len(raw) < len(bom) && bytes.HasPrefix(bom, raw) {
+		return nil
+	}
+	return bytes.TrimLeft(raw, " \t\r\n")
 }
 
 func readRequestBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
@@ -526,9 +692,22 @@ func redactURL(raw string) string {
 }
 
 func looksLikeSSE(raw []byte) bool {
-	trimmed := bytes.TrimLeft(raw, "\xef\xbb\xbf \t\r\n")
-	return bytes.HasPrefix(trimmed, []byte("data:")) ||
-		bytes.HasPrefix(trimmed, []byte("event:"))
+	trimmed := trimSSEPrefix(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == ':' {
+		return true
+	}
+	for _, field := range sseFields {
+		name := []byte(field)
+		if !bytes.HasPrefix(trimmed, name) {
+			continue
+		}
+		rest := trimmed[len(name):]
+		return len(rest) > 0 && (rest[0] == ':' || rest[0] == '\n' || rest[0] == '\r')
+	}
+	return false
 }
 
 func isOpenCodeHost(host string) bool {
@@ -590,17 +769,25 @@ func hopByHop(header http.Header) map[string]bool {
 
 // firstByteReader records when the provider's first response byte arrives.
 type firstByteReader struct {
-	reader io.Reader
-	start  time.Time
-	first  time.Duration
-	seen   bool
+	reader  io.Reader
+	start   time.Time
+	now     func() time.Time
+	onFirst func(time.Duration)
+	first   time.Duration
+	seen    bool
 }
 
 func (f *firstByteReader) Read(p []byte) (int, error) {
 	n, err := f.reader.Read(p)
 	if n > 0 && !f.seen {
 		f.seen = true
-		f.first = time.Since(f.start)
+		if f.now == nil {
+			f.now = time.Now
+		}
+		f.first = f.now().Sub(f.start)
+		if f.onFirst != nil {
+			f.onFirst(f.first)
+		}
 	}
 	return n, err
 }

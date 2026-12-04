@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,6 +87,15 @@ func inspectorDetail(t *testing.T, store *capture.Store, id string) string {
 		t.Fatalf("inspector detail status = %d, body = %s", response.StatusCode, body)
 	}
 	return string(body)
+}
+
+func inspectorExchange(t *testing.T, store *capture.Store, id string) capture.Exchange {
+	t.Helper()
+	var record capture.Exchange
+	if err := json.Unmarshal([]byte(inspectorDetail(t, store, id)), &record); err != nil {
+		t.Fatal(err)
+	}
+	return record
 }
 
 type seenRequest struct {
@@ -167,6 +178,9 @@ func TestChatCompletionRelayAndCapture(t *testing.T) {
 	if record.Stream {
 		t.Fatal("non-streaming response marked as stream")
 	}
+	if record.TerminalExpected != "" || record.TerminalEvent != "" {
+		t.Fatalf("non-stream terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
+	}
 }
 
 func TestStreamingResponsesRelayAndCapture(t *testing.T) {
@@ -248,6 +262,12 @@ func TestStreamingResponsesRelayAndCapture(t *testing.T) {
 	if record.Usage == nil || record.Usage.InputTokens != 7 || record.Usage.OutputTokens != 2 {
 		t.Fatalf("usage = %#v", record.Usage)
 	}
+	if record.TerminalExpected != "response.completed" || record.TerminalEvent != "response.completed" {
+		t.Fatalf("terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
+	}
+	if record.HeadersMS > record.TTFBMS || record.TTFBMS > record.FirstOutputMS || record.FirstOutputMS > record.DurationMS {
+		t.Fatalf("timing order headers=%d ttfb=%d first_output=%d duration=%d", record.HeadersMS, record.TTFBMS, record.FirstOutputMS, record.DurationMS)
+	}
 }
 
 func TestUpstreamErrorPassesThrough(t *testing.T) {
@@ -278,6 +298,9 @@ func TestUpstreamErrorPassesThrough(t *testing.T) {
 	}
 	if string(record.ResponseBody.JSON) == "" {
 		t.Fatalf("error body not captured: %#v", record.ResponseBody)
+	}
+	if record.Stream || record.TerminalExpected != "" || record.TerminalEvent != "" {
+		t.Fatalf("JSON error treated as stream: %#v", record)
 	}
 }
 
@@ -316,7 +339,7 @@ func TestStreamCaptureBoundsRetainedBytesAndKeepsSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := store.Begin(capture.Meta{})
-	stream := newStreamCapture("chat_completions", store, id)
+	stream := newStreamCapture("chat_completions", store, id, time.Now(), time.Now, true)
 
 	first := sse.Event{Data: `{"choices":[{"delta":{"content":"A"}}]}`}
 	stream.maxEvents = 10
@@ -336,6 +359,91 @@ func TestStreamCaptureBoundsRetainedBytesAndKeepsSummary(t *testing.T) {
 	analysis := stream.analysis()
 	if analysis.FinishReason != "stop" || analysis.Usage == nil || analysis.Usage.InputTokens != 5 {
 		t.Fatalf("analysis = %#v", analysis)
+	}
+}
+
+func TestStreamCaptureTimingAndTerminal(t *testing.T) {
+	store, err := capture.New("", 10, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := store.Begin(capture.Meta{})
+	start := time.Unix(1_700_000_000, 0)
+	clock := start
+	stream := newStreamCapture("chat_completions", store, id, start, func() time.Time { return clock }, true)
+
+	clock = start.Add(10 * time.Millisecond)
+	stream.observe(sse.Event{Data: `{"choices":[{"delta":{"tool_calls":[{"id":"call_1"}]}}]}`})
+	if !stream.hasOutput || stream.firstOutput != 10*time.Millisecond {
+		t.Fatalf("tool delta first output = %v, seen = %v", stream.firstOutput, stream.hasOutput)
+	}
+
+	clock = start.Add(40 * time.Millisecond)
+	stream.observe(sse.Event{Data: `{"choices":[{"delta":{"content":"hi"}}]}`})
+	if stream.firstOutput != 10*time.Millisecond {
+		t.Fatalf("later text moved first output to %v", stream.firstOutput)
+	}
+
+	clock = start.Add(90 * time.Millisecond)
+	stream.observe(sse.Event{Data: "[DONE]"})
+
+	stats := stream.stats()
+	if stats.longestGap != 50*time.Millisecond {
+		t.Fatalf("longest gap = %v, want 50ms", stats.longestGap)
+	}
+	if stats.terminalExpected != "[DONE]" || stats.terminalEvent != "[DONE]" {
+		t.Fatalf("terminal = %q / %q", stats.terminalExpected, stats.terminalEvent)
+	}
+}
+
+func TestSSESniffDecision(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix string
+		want   sseSniff
+	}{
+		{"empty", "", sseSniffUnknown},
+		{"heartbeat", ": keep-alive", sseSniffStream},
+		{"split d", "d", sseSniffUnknown},
+		{"split da", "da", sseSniffUnknown},
+		{"split data", "data", sseSniffUnknown},
+		{"data field", "data:", sseSniffStream},
+		{"data newline", "data\n", sseSniffStream},
+		{"event field", "event: message", sseSniffStream},
+		{"id field", "id: 1", sseSniffStream},
+		{"retry field", "retry: 10", sseSniffStream},
+		{"json", `{"error":"slow down"}`, sseSniffBody},
+		{"leading whitespace json", " \r\n{\"ok\":true}", sseSniffBody},
+		{"partial bom", "\xef\xbb", sseSniffUnknown},
+		{"bom data", "\xef\xbb\xbfdata: x", sseSniffStream},
+		{"plain text", "hello", sseSniffBody},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sseSniffDecision([]byte(tc.prefix)); got != tc.want {
+				t.Fatalf("sseSniffDecision(%q) = %v, want %v", tc.prefix, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLooksLikeSSE(t *testing.T) {
+	cases := []struct {
+		body string
+		want bool
+	}{
+		{": keep-alive\n\ndata: hi\n\n", true},
+		{"data: hi\n\n", true},
+		{"event: message\ndata: hi\n\n", true},
+		{"id: 1\n\n", true},
+		{"data", false},
+		{`{"error":"slow down"}`, false},
+		{"hello", false},
+	}
+	for _, tc := range cases {
+		if got := looksLikeSSE([]byte(tc.body)); got != tc.want {
+			t.Errorf("looksLikeSSE(%q) = %v, want %v", tc.body, got, tc.want)
+		}
 	}
 }
 
@@ -364,6 +472,201 @@ func TestMislabeledSSEBodyIsParsed(t *testing.T) {
 	}
 	if record.OutputText != "Hi" {
 		t.Fatalf("output = %q", record.OutputText)
+	}
+	if record.TerminalExpected != "[DONE]" || record.TerminalEvent != "[DONE]" {
+		t.Fatalf("terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
+	}
+}
+
+func TestMislabeledSSERecognizedBeforeEOF(t *testing.T) {
+	sendText := make(chan struct{})
+	release := make(chan struct{})
+	var sendOnce, releaseOnce sync.Once
+	send := func() { sendOnce.Do(func() { close(sendText) }) }
+	finish := func() { releaseOnce.Do(func() { close(release) }) }
+	defer func() {
+		send()
+		finish()
+	}()
+
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+
+		// Split the first SSE field across reads. The proxy must pass these
+		// bytes through while it is still deciding whether this is a stream.
+		_, _ = io.WriteString(w, "da")
+		flusher.Flush()
+		<-sendText
+
+		_, _ = io.WriteString(w, "ta: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\"}]}}]}\n\n")
+		flusher.Flush()
+		<-release
+
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"model\":\"m\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	})
+	store, server := setup(t, upstream, func(options *Options) {
+		options.MaxBodyBytes = 1 << 20
+	})
+
+	request, err := http.NewRequest(
+		http.MethodPost,
+		server.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"m","stream":true}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+
+	reader := bufio.NewReader(response.Body)
+	prefix := make([]byte, 2)
+	if _, err := io.ReadFull(reader, prefix); err != nil {
+		t.Fatalf("read undecided prefix: %v", err)
+	}
+	if string(prefix) != "da" {
+		t.Fatalf("undecided prefix = %q, want %q", prefix, "da")
+	}
+
+	send()
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read first event: %v", err)
+	}
+	line = string(prefix) + line
+	if !strings.HasPrefix(line, "data:") || !strings.Contains(line, "tool_calls") {
+		t.Fatalf("first event line = %q", line)
+	}
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("read first event terminator: %v", err)
+	}
+
+	id := response.Header.Get("X-Cake-Proxy-Exchange")
+	live := inspectorExchange(t, store, id)
+	if live.State != capture.StateInFlight {
+		t.Fatalf("state while upstream is paused = %q", live.State)
+	}
+	if live.Status != http.StatusOK || !live.Stream {
+		t.Fatalf("live status/stream = %d / %v", live.Status, live.Stream)
+	}
+	if len(live.Events) != 1 || !strings.Contains(fmt.Sprint(live.Events[0].Data), "tool_calls") {
+		t.Fatalf("live events = %#v", live.Events)
+	}
+
+	time.Sleep(25 * time.Millisecond)
+	finish()
+	rest, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rest), `"hi"`) || !strings.Contains(string(rest), "[DONE]") {
+		t.Fatalf("remaining body = %q", rest)
+	}
+
+	record := waitForRecord(t, store, id)
+	if record.State != capture.StateComplete || !record.Stream {
+		t.Fatalf("record state/stream = %q / %v", record.State, record.Stream)
+	}
+	if len(record.Events) != 4 {
+		t.Fatalf("events = %d: %#v", len(record.Events), record.Events)
+	}
+	if record.OutputText != "hi" || record.FinishReason != "stop" {
+		t.Fatalf("output = %q, finish = %q", record.OutputText, record.FinishReason)
+	}
+	if record.Usage == nil || record.Usage.InputTokens != 5 {
+		t.Fatalf("usage = %#v", record.Usage)
+	}
+	if record.TerminalExpected != "[DONE]" || record.TerminalEvent != "[DONE]" {
+		t.Fatalf("terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
+	}
+	if record.HeadersMS > record.TTFBMS || record.TTFBMS > record.FirstOutputMS || record.FirstOutputMS > record.DurationMS {
+		t.Fatalf("timing order headers=%d ttfb=%d first_output=%d duration=%d", record.HeadersMS, record.TTFBMS, record.FirstOutputMS, record.DurationMS)
+	}
+	if record.LongestGapMS < 20 {
+		t.Fatalf("longest gap = %dms, want the paused interval", record.LongestGapMS)
+	}
+}
+
+func TestMislabeledSSEWithHeartbeat(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	finish := func() { releaseOnce.Do(func() { close(release) }) }
+	defer finish()
+
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = io.WriteString(w, ": keep-alive\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		flusher.Flush()
+		<-release
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	})
+	store, server := setup(t, upstream, func(options *Options) {
+		options.MaxBodyBytes = 1 << 20
+	})
+
+	request, err := http.NewRequest(
+		http.MethodPost,
+		server.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"m","stream":true}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+
+	reader := bufio.NewReader(response.Body)
+	var line string
+	for {
+		line, err = reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read first event: %v", err)
+		}
+		if strings.HasPrefix(line, "data:") {
+			break
+		}
+	}
+	if !strings.Contains(line, `"hi"`) {
+		t.Fatalf("first event line = %q", line)
+	}
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("read first event terminator: %v", err)
+	}
+
+	id := response.Header.Get("X-Cake-Proxy-Exchange")
+	live := inspectorExchange(t, store, id)
+	if live.State != capture.StateInFlight || !live.Stream || len(live.Events) != 1 {
+		t.Fatalf("live record = %#v", live)
+	}
+
+	finish()
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatal(err)
+	}
+	record := waitForRecord(t, store, id)
+	if record.State != capture.StateComplete || record.OutputText != "hi" {
+		t.Fatalf("record state/output = %q / %q", record.State, record.OutputText)
+	}
+	if record.TerminalEvent != "[DONE]" {
+		t.Fatalf("terminal = %q", record.TerminalEvent)
 	}
 }
 
@@ -857,6 +1160,12 @@ func TestStreamingClientCancelIsCanceled(t *testing.T) {
 	if !strings.Contains(record.Error, "client canceled the request") {
 		t.Fatalf("error = %q", record.Error)
 	}
+	if record.Status != http.StatusOK || !record.Stream {
+		t.Fatalf("canceled status/stream = %d / %v", record.Status, record.Stream)
+	}
+	if record.TerminalExpected != "[DONE]" || record.TerminalEvent != "" {
+		t.Fatalf("canceled terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
+	}
 }
 
 func TestUpstreamReadErrorIsRecordedAsError(t *testing.T) {
@@ -1101,6 +1410,35 @@ func TestStreamEventCapBoundary(t *testing.T) {
 	}
 }
 
+func TestStreamTerminalSignal(t *testing.T) {
+	t.Run("chat missing DONE", func(t *testing.T) {
+		fixture := streamFixtures[0]
+		record := runStream(t, fixture.path, fixture.filler+fixture.terminal)
+		if record.State != capture.StateComplete || record.FinishReason != "stop" {
+			t.Fatalf("state/finish = %q / %q", record.State, record.FinishReason)
+		}
+		if record.TerminalExpected != "[DONE]" || record.TerminalEvent != "" {
+			t.Fatalf("terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
+		}
+	})
+
+	t.Run("chat DONE", func(t *testing.T) {
+		fixture := streamFixtures[0]
+		record := runStream(t, fixture.path, fixture.filler+fixture.terminal+fixture.trailer)
+		if record.TerminalExpected != "[DONE]" || record.TerminalEvent != "[DONE]" {
+			t.Fatalf("terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
+		}
+	})
+
+	t.Run("responses completed", func(t *testing.T) {
+		fixture := streamFixtures[1]
+		record := runStream(t, fixture.path, fixture.filler+fixture.terminal)
+		if record.TerminalExpected != "response.completed" || record.TerminalEvent != "response.completed" {
+			t.Fatalf("terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
+		}
+	})
+}
+
 func TestOversizedStreamEventIsOmittedAndTerminalUsageSurvives(t *testing.T) {
 	first := "data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n\n"
 	overSized := "data: {\"choices\":[{\"delta\":{\"content\":\"" +
@@ -1186,5 +1524,8 @@ func TestOversizedStreamEventIsOmittedAndTerminalUsageSurvives(t *testing.T) {
 	}
 	if record.FinishReason != "stop" {
 		t.Fatalf("finish = %q", record.FinishReason)
+	}
+	if record.TerminalExpected != "[DONE]" || record.TerminalEvent != "" {
+		t.Fatalf("terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
 	}
 }

@@ -64,6 +64,9 @@ func TestIndexAndAssets(t *testing.T) {
 	if !strings.Contains(body, "events_omitted") {
 		t.Fatal("inspector does not render omitted stream events")
 	}
+	if !strings.Contains(body, "terminal_expected") || !strings.Contains(body, "first_output_ms") {
+		t.Fatal("inspector does not render stream timing and terminal state")
+	}
 }
 
 func TestConfig(t *testing.T) {
@@ -92,10 +95,16 @@ func TestExchangeListAndDetail(t *testing.T) {
 	store.AppendEvent(id, capture.Event{Data: map[string]any{"delta": "hi"}})
 	store.OmitEvents(id, 2)
 	store.Finish(id, capture.Finish{
-		State:      capture.StateComplete,
-		Status:     http.StatusOK,
-		OutputText: "hi",
-		Usage:      &capture.Usage{InputTokens: 1, OutputTokens: 1, TotalTokens: 2},
+		State:            capture.StateComplete,
+		Status:           http.StatusOK,
+		OutputText:       "hi",
+		Usage:            &capture.Usage{InputTokens: 1, OutputTokens: 1, TotalTokens: 2},
+		Headers:          12 * time.Millisecond,
+		TTFB:             20 * time.Millisecond,
+		FirstOutput:      30 * time.Millisecond,
+		LongestGap:       8 * time.Millisecond,
+		TerminalExpected: "response.completed",
+		TerminalEvent:    "response.completed",
 	})
 
 	response, body := get(t, server.URL+"/api/exchanges")
@@ -115,6 +124,9 @@ func TestExchangeListAndDetail(t *testing.T) {
 	if list.Exchanges[0].EventsOmitted != 2 || !list.Exchanges[0].EventsTruncated {
 		t.Fatalf("list omissions = %#v", list.Exchanges[0])
 	}
+	if list.Exchanges[0].FirstOutputMS != 30 || list.Exchanges[0].TerminalEvent != "response.completed" {
+		t.Fatalf("list timing/terminal = %#v", list.Exchanges[0])
+	}
 
 	response, body = get(t, server.URL+"/api/exchanges/"+id)
 	if response.StatusCode != http.StatusOK {
@@ -129,6 +141,9 @@ func TestExchangeListAndDetail(t *testing.T) {
 	}
 	if exchange.EventsOmitted != 2 || !exchange.EventsTruncated {
 		t.Fatalf("exchange omissions = %#v", exchange)
+	}
+	if exchange.HeadersMS != 12 || exchange.LongestGapMS != 8 || exchange.TerminalExpected != "response.completed" {
+		t.Fatalf("exchange timing/terminal = %#v", exchange)
 	}
 }
 

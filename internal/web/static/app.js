@@ -169,7 +169,14 @@ function recordSignature(record) {
   return [
     record.state,
     record.status,
+    record.stream ? 1 : 0,
     record.duration_ms,
+    record.headers_ms,
+    record.ttfb_ms,
+    record.first_output_ms,
+    record.longest_gap_ms,
+    record.terminal_expected || '',
+    record.terminal_event || '',
     record.events ? record.events.length : 0,
     record.events_omitted || 0,
     record.events_truncated ? 1 : 0,
@@ -264,6 +271,7 @@ function summaryMeta(summary) {
   }
   if (summary.duration_ms) parts.push(formatDuration(summary.duration_ms));
   if (summary.finish_reason) parts.push(summary.finish_reason);
+  if (summary.terminal_expected && !summary.terminal_event) parts.push('terminal missing');
   if (summary.events_omitted) {
     parts.push(formatCount(summary.events_omitted) + ' events omitted');
   }
@@ -275,19 +283,28 @@ function summaryMeta(summary) {
 
 function statusInfo(record) {
   if (record.state === 'in_flight') {
+    if (record.status) return { cls: statusClass(record.status), text: String(record.status) };
     return { cls: 'live', text: record.stream ? 'streaming' : 'waiting' };
   }
   if (record.state === 'canceled') {
-    return { cls: 'warn', text: record.status ? String(record.status) : 'canceled' };
+    return record.status
+      ? { cls: statusClass(record.status), text: String(record.status) }
+      : { cls: 'warn', text: 'canceled' };
   }
   if (record.state === 'error' || record.state === 'interrupted') {
-    return { cls: 'bad', text: record.status ? String(record.status) : 'error' };
+    return record.status
+      ? { cls: statusClass(record.status), text: String(record.status) }
+      : { cls: 'bad', text: 'error' };
   }
   const code = record.status;
   if (!code) return { cls: '', text: '—' };
-  if (code < 300) return { cls: 'ok', text: String(code) };
-  if (code < 500) return { cls: 'warn', text: String(code) };
-  return { cls: 'bad', text: String(code) };
+  return { cls: statusClass(code), text: String(code) };
+}
+
+function statusClass(code) {
+  if (code < 300) return 'ok';
+  if (code < 500) return 'warn';
+  return 'bad';
 }
 
 /* ------------------------------------------------------------------ select */
@@ -350,7 +367,10 @@ function detailHead(record) {
     record.id,
     formatDateTime(record.started_at),
     record.duration_ms ? formatDuration(record.duration_ms) : null,
-    record.ttfb_ms !== undefined ? 'ttfb ' + formatDuration(record.ttfb_ms) : null,
+    record.headers_ms !== undefined ? 'headers ' + formatDuration(record.headers_ms) : null,
+    record.ttfb_ms !== undefined ? 'first byte ' + formatDuration(record.ttfb_ms) : null,
+    record.first_output_ms !== undefined ? 'first output ' + formatDuration(record.first_output_ms) : null,
+    record.longest_gap_ms ? 'longest gap ' + formatDuration(record.longest_gap_ms) : null,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -368,6 +388,13 @@ function detailHead(record) {
     }
   }
   if (record.finish_reason) chips.push(chip('finish', record.finish_reason));
+  if (record.terminal_expected) {
+    if (record.terminal_event) {
+      chips.push(chip('terminal', record.terminal_event));
+    } else {
+      chips.push(chip('terminal', 'missing: ' + record.terminal_expected, 'bad'));
+    }
+  }
   if (record.output_text) {
     chips.push(chip('output text', formatCount(record.output_text.length) + ' chars'));
   }
@@ -390,7 +417,7 @@ function detailHead(record) {
       el('span', { class: 'status ' + status.cls }, el('span', { class: 'dot' }), status.text),
       el('span', { class: 'badge api' }, apiLabel(record.api)),
       record.stream ? el('span', { class: 'badge stream' }, 'stream') : null,
-      record.state === 'in_flight' ? el('span', { class: 'badge' }, 'in flight') : null,
+      el('span', { class: 'badge state' }, record.state === 'in_flight' ? 'in flight' : record.state),
     ),
     el('div', { class: 'line2' }, line2),
     el('div', { class: 'line3' }, 'upstream ' + record.upstream_url),

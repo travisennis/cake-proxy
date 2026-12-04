@@ -93,6 +93,40 @@ func (s *Store) Begin(meta Meta) string {
 	return id
 }
 
+// ResponseStarted records the upstream status and headers as soon as they
+// arrive, so the inspector can show them while the body is still streaming.
+func (s *Store) ResponseStarted(id string, status int, headers map[string][]string, stream bool, elapsed time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, ok := s.records[id]
+	if !ok {
+		return
+	}
+	record.Status = status
+	record.ResponseHeaders = headers
+	record.Stream = stream
+	record.HeadersMS = elapsed.Milliseconds()
+}
+
+// FirstByte records when the first response body byte arrived.
+func (s *Store) FirstByte(id string, elapsed time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if record, ok := s.records[id]; ok {
+		record.TTFBMS = elapsed.Milliseconds()
+	}
+}
+
+// MarkStreaming records that a response turned out to be a stream even though
+// its Content-Type did not say so.
+func (s *Store) MarkStreaming(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if record, ok := s.records[id]; ok {
+		record.Stream = true
+	}
+}
+
 // AppendEvent adds one streamed event. It never grows a record past MaxEvents.
 // It reports whether the event was retained; an event rejected by the cap is
 // counted as omitted.
@@ -151,7 +185,12 @@ func (s *Store) Finish(id string, fin Finish) {
 	record.Error = fin.Error
 	record.CompletedAt = time.Now().UTC()
 	record.DurationMS = record.CompletedAt.Sub(record.StartedAt).Milliseconds()
+	record.HeadersMS = fin.Headers.Milliseconds()
 	record.TTFBMS = fin.TTFB.Milliseconds()
+	record.FirstOutputMS = fin.FirstOutput.Milliseconds()
+	record.LongestGapMS = fin.LongestGap.Milliseconds()
+	record.TerminalExpected = fin.TerminalExpected
+	record.TerminalEvent = fin.TerminalEvent
 	if fin.Model != "" {
 		record.Model = fin.Model
 	}
@@ -184,21 +223,26 @@ func (s *Store) List() []Summary {
 			continue
 		}
 		summary := Summary{
-			ID:              record.ID,
-			StartedAt:       record.StartedAt,
-			State:           record.State,
-			Method:          record.Method,
-			Path:            record.Path,
-			API:             record.API,
-			Model:           record.Model,
-			Status:          record.Status,
-			Stream:          record.Stream,
-			DurationMS:      record.DurationMS,
-			TTFBMS:          record.TTFBMS,
-			FinishReason:    record.FinishReason,
-			OutputChars:     len(record.OutputText),
-			EventsTruncated: record.EventsTruncated,
-			EventsOmitted:   record.EventsOmitted,
+			ID:               record.ID,
+			StartedAt:        record.StartedAt,
+			State:            record.State,
+			Method:           record.Method,
+			Path:             record.Path,
+			API:              record.API,
+			Model:            record.Model,
+			Status:           record.Status,
+			Stream:           record.Stream,
+			DurationMS:       record.DurationMS,
+			HeadersMS:        record.HeadersMS,
+			TTFBMS:           record.TTFBMS,
+			FirstOutputMS:    record.FirstOutputMS,
+			LongestGapMS:     record.LongestGapMS,
+			TerminalExpected: record.TerminalExpected,
+			TerminalEvent:    record.TerminalEvent,
+			FinishReason:     record.FinishReason,
+			OutputChars:      len(record.OutputText),
+			EventsTruncated:  record.EventsTruncated,
+			EventsOmitted:    record.EventsOmitted,
 		}
 		if record.Usage != nil {
 			usage := *record.Usage

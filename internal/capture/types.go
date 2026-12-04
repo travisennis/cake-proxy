@@ -89,29 +89,39 @@ type Exchange struct {
 	OutputText   string `json:"output_text,omitempty"`
 	Error        string `json:"error,omitempty"`
 
-	Usage      *Usage `json:"usage,omitempty"`
-	DurationMS int64  `json:"duration_ms,omitempty"`
-	TTFBMS     int64  `json:"ttfb_ms,omitempty"`
+	Usage            *Usage `json:"usage,omitempty"`
+	DurationMS       int64  `json:"duration_ms,omitempty"`
+	HeadersMS        int64  `json:"headers_ms,omitempty"`
+	TTFBMS           int64  `json:"ttfb_ms,omitempty"`
+	FirstOutputMS    int64  `json:"first_output_ms,omitempty"`
+	LongestGapMS     int64  `json:"longest_gap_ms,omitempty"`
+	TerminalExpected string `json:"terminal_expected,omitempty"`
+	TerminalEvent    string `json:"terminal_event,omitempty"`
 }
 
 // Summary is the list-view projection of an exchange.
 type Summary struct {
-	ID              string    `json:"id"`
-	StartedAt       time.Time `json:"started_at"`
-	State           string    `json:"state"`
-	Method          string    `json:"method"`
-	Path            string    `json:"path"`
-	API             string    `json:"api"`
-	Model           string    `json:"model,omitempty"`
-	Status          int       `json:"status,omitempty"`
-	Stream          bool      `json:"stream"`
-	DurationMS      int64     `json:"duration_ms,omitempty"`
-	TTFBMS          int64     `json:"ttfb_ms,omitempty"`
-	Usage           *Usage    `json:"usage,omitempty"`
-	FinishReason    string    `json:"finish_reason,omitempty"`
-	OutputChars     int       `json:"output_chars,omitempty"`
-	EventsTruncated bool      `json:"events_truncated,omitempty"`
-	EventsOmitted   int       `json:"events_omitted,omitempty"`
+	ID               string    `json:"id"`
+	StartedAt        time.Time `json:"started_at"`
+	State            string    `json:"state"`
+	Method           string    `json:"method"`
+	Path             string    `json:"path"`
+	API              string    `json:"api"`
+	Model            string    `json:"model,omitempty"`
+	Status           int       `json:"status,omitempty"`
+	Stream           bool      `json:"stream"`
+	DurationMS       int64     `json:"duration_ms,omitempty"`
+	HeadersMS        int64     `json:"headers_ms,omitempty"`
+	TTFBMS           int64     `json:"ttfb_ms,omitempty"`
+	FirstOutputMS    int64     `json:"first_output_ms,omitempty"`
+	LongestGapMS     int64     `json:"longest_gap_ms,omitempty"`
+	TerminalExpected string    `json:"terminal_expected,omitempty"`
+	TerminalEvent    string    `json:"terminal_event,omitempty"`
+	Usage            *Usage    `json:"usage,omitempty"`
+	FinishReason     string    `json:"finish_reason,omitempty"`
+	OutputChars      int       `json:"output_chars,omitempty"`
+	EventsTruncated  bool      `json:"events_truncated,omitempty"`
+	EventsOmitted    int       `json:"events_omitted,omitempty"`
 }
 
 // Meta is the information known before the upstream request is sent.
@@ -129,18 +139,23 @@ type Meta struct {
 
 // Finish is the information known when the exchange ends.
 type Finish struct {
-	State           string
-	Status          int
-	ResponseHeaders map[string][]string
-	ResponseBody    Body
-	BodyTruncated   bool
-	Model           string
-	FinishReason    string
-	OutputText      string
-	Usage           *Usage
-	Stream          bool
-	TTFB            time.Duration
-	Error           string
+	State            string
+	Status           int
+	ResponseHeaders  map[string][]string
+	ResponseBody     Body
+	BodyTruncated    bool
+	Model            string
+	FinishReason     string
+	OutputText       string
+	Usage            *Usage
+	Stream           bool
+	Headers          time.Duration
+	TTFB             time.Duration
+	FirstOutput      time.Duration
+	LongestGap       time.Duration
+	TerminalExpected string
+	TerminalEvent    string
+	Error            string
 }
 
 // clone returns a copy that can be marshaled without racing the relay loop.

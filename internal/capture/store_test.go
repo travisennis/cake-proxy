@@ -31,13 +31,18 @@ func beginTestExchange(store *Store, model string) string {
 
 func finishTestExchange(store *Store, id string, output string) {
 	store.Finish(id, Finish{
-		State:        StateComplete,
-		Status:       http.StatusOK,
-		ResponseBody: FromBytes([]byte(`{"ok":true}`)),
-		Model:        "m",
-		OutputText:   output,
-		Usage:        &Usage{InputTokens: 3, OutputTokens: 2, TotalTokens: 5},
-		TTFB:         25 * time.Millisecond,
+		State:            StateComplete,
+		Status:           http.StatusOK,
+		ResponseBody:     FromBytes([]byte(`{"ok":true}`)),
+		Model:            "m",
+		OutputText:       output,
+		Usage:            &Usage{InputTokens: 3, OutputTokens: 2, TotalTokens: 5},
+		Headers:          10 * time.Millisecond,
+		TTFB:             25 * time.Millisecond,
+		FirstOutput:      30 * time.Millisecond,
+		LongestGap:       15 * time.Millisecond,
+		TerminalExpected: "[DONE]",
+		TerminalEvent:    "[DONE]",
 	})
 }
 
@@ -59,6 +64,12 @@ func TestStoreLifecycle(t *testing.T) {
 	}
 	if record.DurationMS < 0 || record.TTFBMS != 25 {
 		t.Fatalf("timings = %dms / %dms", record.DurationMS, record.TTFBMS)
+	}
+	if record.HeadersMS != 10 || record.FirstOutputMS != 30 || record.LongestGapMS != 15 {
+		t.Fatalf("stream timings = %d / %d / %d", record.HeadersMS, record.FirstOutputMS, record.LongestGapMS)
+	}
+	if record.TerminalExpected != "[DONE]" || record.TerminalEvent != "[DONE]" {
+		t.Fatalf("terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
 	}
 	if record.OutputText != "hi" || record.Usage == nil || record.Usage.TotalTokens != 5 {
 		t.Fatalf("record = %#v", record)
@@ -120,6 +131,33 @@ func TestStorePersistsOmittedEvents(t *testing.T) {
 	}
 }
 
+func TestStoreResponseProgress(t *testing.T) {
+	store := testStore(t, "", 10)
+	id := beginTestExchange(store, "m")
+
+	store.ResponseStarted(id, http.StatusOK, map[string][]string{"Content-Type": {"text/event-stream"}}, true, 12*time.Millisecond)
+	store.FirstByte(id, 20*time.Millisecond)
+
+	record, ok := store.Get(id)
+	if !ok || record.State != StateInFlight {
+		t.Fatalf("record = %#v, %v", record, ok)
+	}
+	if record.Status != http.StatusOK || !record.Stream || record.HeadersMS != 12 || record.TTFBMS != 20 {
+		t.Fatalf("live response = %#v", record)
+	}
+
+	store.MarkStreaming(id)
+	record, _ = store.Get(id)
+	if !record.Stream {
+		t.Fatal("mislabeled stream was not marked")
+	}
+
+	summary := store.List()[0]
+	if summary.Status != http.StatusOK || !summary.Stream || summary.HeadersMS != 12 || summary.TTFBMS != 20 {
+		t.Fatalf("summary = %#v", summary)
+	}
+}
+
 func TestStorePersistsAndReloads(t *testing.T) {
 	dir := t.TempDir()
 	store := testStore(t, dir, 10)
@@ -139,6 +177,9 @@ func TestStorePersistsAndReloads(t *testing.T) {
 	record, ok := reloaded.Get(id)
 	if !ok || record.State != StateComplete || record.OutputText != "hello" {
 		t.Fatalf("reloaded = %#v, %v", record, ok)
+	}
+	if record.HeadersMS != 10 || record.FirstOutputMS != 30 || record.LongestGapMS != 15 || record.TerminalEvent != "[DONE]" {
+		t.Fatalf("reloaded timings/terminal = %#v", record)
 	}
 }
 

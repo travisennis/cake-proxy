@@ -85,6 +85,41 @@ func analyzeChatBody(raw json.RawMessage) Analysis {
 	return analysis
 }
 
+// TerminalSignal names the event that marks a clean end of stream for a
+// recognized endpoint. It is empty when the endpoint has no stream contract.
+func TerminalSignal(api string) string {
+	switch api {
+	case APIChatCompletions:
+		return "[DONE]"
+	case APIResponses:
+		return "response.completed"
+	}
+	return ""
+}
+
+// ObservedTerminal returns the terminal signal carried by event, or an empty
+// string when the event is not terminal. The Responses API also accepts its
+// incomplete and failed terminal events; the provider outcome records which
+// one arrived.
+func ObservedTerminal(api string, event capture.Event) string {
+	switch api {
+	case APIChatCompletions:
+		if strings.TrimSpace(str(event.Data)) == "[DONE]" {
+			return "[DONE]"
+		}
+	case APIResponses:
+		name := event.Name
+		if name == "" {
+			name = str(asMap(event.Data)["type"])
+		}
+		switch name {
+		case "response.completed", "response.incomplete", "response.failed":
+			return name
+		}
+	}
+	return ""
+}
+
 // StreamAnalyzer incrementally summarizes a streamed response. The relay
 // observes every parsed event, including events beyond the capture caps, so
 // the final model, usage, finish reason, and output text survive a bounded
@@ -108,18 +143,20 @@ func NewStreamAnalyzer(api string) *StreamAnalyzer {
 	return &StreamAnalyzer{api: api}
 }
 
-// Observe adds one parsed event to the summary.
-func (a *StreamAnalyzer) Observe(event capture.Event) {
+// Observe adds one parsed event to the summary. It reports whether the event
+// carried meaningful assistant output: text, a refusal, or a tool delta.
+func (a *StreamAnalyzer) Observe(event capture.Event) bool {
 	data, ok := event.Data.(map[string]any)
 	if !ok {
-		return
+		return false
 	}
 	switch a.api {
 	case APIChatCompletions:
-		a.observeChat(data)
+		return a.observeChat(data)
 	case APIResponses:
-		a.observeResponses(event.Name, data)
+		return a.observeResponses(event.Name, data)
 	}
+	return false
 }
 
 // Analysis returns the summary observed so far.
@@ -141,7 +178,8 @@ func (a *StreamAnalyzer) Analysis() Analysis {
 	return analysis
 }
 
-func (a *StreamAnalyzer) observeChat(data map[string]any) {
+func (a *StreamAnalyzer) observeChat(data map[string]any) bool {
+	meaningful := false
 	if model := str(data["model"]); model != "" {
 		a.model = model
 	}
@@ -154,12 +192,17 @@ func (a *StreamAnalyzer) observeChat(data map[string]any) {
 			a.finishReason = finish
 		}
 		if delta := asMap(choice["delta"]); delta != nil {
+			if hasContent(delta["content"]) || str(delta["refusal"]) != "" ||
+				len(asSlice(delta["tool_calls"])) > 0 || asMap(delta["function_call"]) != nil {
+				meaningful = true
+			}
 			appendContent(&a.chatText, delta["content"])
 		}
 	}
+	return meaningful
 }
 
-func (a *StreamAnalyzer) observeResponses(name string, data map[string]any) {
+func (a *StreamAnalyzer) observeResponses(name string, data map[string]any) bool {
 	switch name {
 	case "response.created", "response.in_progress", "response.completed",
 		"response.incomplete", "response.failed":
@@ -183,21 +226,40 @@ func (a *StreamAnalyzer) observeResponses(name string, data map[string]any) {
 		if delta := str(data["delta"]); delta != "" {
 			a.responsesText.WriteString(delta)
 			a.sawDelta = true
+			return true
 		}
 	case "response.refusal.delta":
 		if delta := str(data["delta"]); delta != "" {
 			a.responsesText.WriteString(delta)
 			a.sawDelta = true
+			return true
+		}
+	case "response.function_call_arguments.delta":
+		if str(data["delta"]) != "" {
+			return true
+		}
+	case "response.output_item.added", "response.output_item.done":
+		item := asMap(data["item"])
+		if name == "response.output_item.done" && !a.sawDelta {
+			before := len(a.responsesFallback.String())
+			appendResponseItem(&a.responsesFallback, data["item"])
+			if len(a.responsesFallback.String()) > before {
+				return true
+			}
+		}
+		if isToolItem(item) {
+			return true
 		}
 	case "response.output_text.done":
 		if !a.sawDelta {
-			a.responsesText.WriteString(str(data["text"]))
-		}
-	case "response.output_item.done":
-		if !a.sawDelta {
-			appendResponseItem(&a.responsesFallback, data["item"])
+			text := str(data["text"])
+			if text != "" {
+				a.responsesText.WriteString(text)
+				return true
+			}
 		}
 	}
+	return false
 }
 
 func analyzeResponsesBody(raw json.RawMessage) Analysis {
@@ -231,6 +293,32 @@ func responseStatus(obj map[string]any) string {
 		}
 	}
 	return str(obj["status"])
+}
+
+func hasContent(content any) bool {
+	switch value := content.(type) {
+	case string:
+		return value != ""
+	case []any:
+		for _, rawPart := range value {
+			if str(asMap(rawPart)["text"]) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isToolItem(item map[string]any) bool {
+	if item == nil {
+		return false
+	}
+	switch str(item["type"]) {
+	case "function_call", "custom_tool_call", "mcp_call", "computer_call",
+		"file_search_call", "web_search_call":
+		return true
+	}
+	return false
 }
 
 func appendContent(text *textAccumulator, content any) {

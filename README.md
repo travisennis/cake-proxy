@@ -64,8 +64,10 @@ go install github.com/travisennis/cake-proxy/cmd/cake-proxy@v0.1.0
 - the assembled response, the raw body for non-streamed responses, and the
   streamed events with their exact JSON payloads
 - request and response headers with credentials redacted
-- provider-reported usage, finish reason, time to first byte, and capture
-  truncation markers, including how many streamed events were omitted
+- provider-reported usage, finish reason, response-header / first-byte /
+  first-output timing, the longest gap between stream events, and the expected
+  versus observed terminal signal
+- capture truncation markers, including how many streamed events were omitted
 - the final model, usage, and finish reason even when a long stream exceeds
   the retained-event caps
 
@@ -105,7 +107,12 @@ The upstream flag is the base URL that endpoints live under. For example,
 `https://openrouter.ai/api/v1/chat/completions`.
 
 Server-sent event streams are flushed byte for byte as they arrive; they are
-never buffered or re-serialized. Non-streaming bodies are relayed verbatim.
+never buffered or re-serialized. A response that is not labeled
+`text/event-stream` is relayed immediately while a bounded 64 KiB prefix is
+inspected. A leading SSE comment (a heartbeat) or field such as `data:` or
+`event:` switches to live parsing across read boundaries, so a mislabeled
+stream becomes visible before EOF while ordinary JSON and JSON error bodies
+remain non-stream records. Non-streaming bodies are relayed verbatim.
 Compression is disabled on the upstream request so captured streams stay
 readable.
 
@@ -120,7 +127,12 @@ memory-only run. Files are created with mode `0600` in a `0700` directory.
 Streamed events are retained up to 20,000 events, 32 MiB of event payload, and
 1 MiB per event. Every parsed event still updates the summary, so the final
 model, usage, and finish reason survive those caps; omitted events are counted
-in the record and shown in the inspector.
+in the record and shown in the inspector. The record also keeps request-start
+timing for response headers, the first body byte, the first meaningful streamed
+output, and the longest gap between events, plus the endpoint's expected terminal
+signal and the one that arrived. Relay state, HTTP status, and provider outcome
+stay separate: an EOF after a clean HTTP response can complete the relay while
+the expected terminal event is still missing.
 
 ## Troubleshooting
 

@@ -189,6 +189,68 @@ func TestStreamAnalyzerBoundsOutputText(t *testing.T) {
 	}
 }
 
+func TestStreamAnalyzerMeaningfulOutput(t *testing.T) {
+	chat := NewStreamAnalyzer(APIChatCompletions)
+	if chat.Observe(capture.Event{Data: map[string]any{
+		"choices": []any{map[string]any{"delta": map[string]any{"content": "hi"}}},
+	}}) != true {
+		t.Fatal("chat text delta was not meaningful")
+	}
+	if chat.Observe(capture.Event{Data: map[string]any{
+		"choices": []any{map[string]any{"delta": map[string]any{
+			"tool_calls": []any{map[string]any{"id": "call_1"}},
+		}}},
+	}}) != true {
+		t.Fatal("chat tool delta was not meaningful")
+	}
+	if chat.Observe(capture.Event{Data: map[string]any{
+		"choices": []any{map[string]any{"delta": map[string]any{}, "finish_reason": "stop"}},
+	}}) {
+		t.Fatal("a finish-only chunk was treated as output")
+	}
+
+	responses := NewStreamAnalyzer(APIResponses)
+	if responses.Observe(capture.Event{
+		Name: "response.function_call_arguments.delta",
+		Data: map[string]any{"delta": `{"city":`},
+	}) != true {
+		t.Fatal("responses tool delta was not meaningful")
+	}
+	if responses.Observe(capture.Event{
+		Name: "response.output_item.added",
+		Data: map[string]any{"item": map[string]any{"type": "function_call"}},
+	}) != true {
+		t.Fatal("a responses tool item was not meaningful")
+	}
+	if responses.Observe(capture.Event{
+		Name: "response.completed",
+		Data: map[string]any{"response": map[string]any{"status": "completed"}},
+	}) {
+		t.Fatal("a terminal event was treated as output")
+	}
+}
+
+func TestTerminalSignals(t *testing.T) {
+	if got := TerminalSignal(APIChatCompletions); got != "[DONE]" {
+		t.Fatalf("chat terminal = %q", got)
+	}
+	if got := TerminalSignal(APIResponses); got != "response.completed" {
+		t.Fatalf("responses terminal = %q", got)
+	}
+	if got := TerminalSignal(APIOther); got != "" {
+		t.Fatalf("other terminal = %q", got)
+	}
+	if got := ObservedTerminal(APIChatCompletions, capture.Event{Data: "[DONE]"}); got != "[DONE]" {
+		t.Fatalf("observed chat terminal = %q", got)
+	}
+	if got := ObservedTerminal(APIChatCompletions, capture.Event{Data: "done"}); got != "" {
+		t.Fatalf("non-terminal chat event = %q", got)
+	}
+	if got := ObservedTerminal(APIResponses, capture.Event{Name: "response.incomplete"}); got != "response.incomplete" {
+		t.Fatalf("observed responses terminal = %q", got)
+	}
+}
+
 func TestAnalyzeResponsesIncompleteReason(t *testing.T) {
 	body := capture.FromBytes([]byte(`{
 		"model": "gpt-5",
