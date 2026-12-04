@@ -331,7 +331,8 @@ Flags:
   -allow-remote                allow a non-loopback bind (no UI authentication)
 
 The client credential is forwarded unless -upstream-key-env is set. The real
-credential is never written to the capture store; credential headers are
-redacted.
+credential is never written to the capture store; credential headers, including
+the configured -upstream-key-header, are redacted. An unparseable query is
+omitted from diagnostics, and target URLs in proxy error text are sanitized.
 `, defaultListen)
 }

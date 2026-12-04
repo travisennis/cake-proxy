@@ -225,3 +225,17 @@ func TestRedactHeaders(t *testing.T) {
 		t.Fatalf("content-type = %v", redacted["Content-Type"])
 	}
 }
+
+func TestRedactHeadersConfiguredCredential(t *testing.T) {
+	headers := http.Header{
+		"X-Custom-Key": {"secret"},
+		"X-Other":      {"kept"},
+	}
+	redacted := RedactHeaders(headers, "x-custom-key")
+	if got := redacted["X-Custom-Key"]; len(got) != 1 || got[0] != "<redacted>" {
+		t.Fatalf("x-custom-key = %v", got)
+	}
+	if got := redacted["X-Other"]; len(got) != 1 || got[0] != "kept" {
+		t.Fatalf("x-other = %v", got)
+	}
+}

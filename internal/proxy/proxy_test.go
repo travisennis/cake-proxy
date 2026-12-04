@@ -18,6 +18,7 @@ import (
 
 	"github.com/travisennis/cake-proxy/internal/capture"
 	"github.com/travisennis/cake-proxy/internal/sse"
+	"github.com/travisennis/cake-proxy/internal/web"
 )
 
 func setup(t *testing.T, upstream http.Handler, mutate func(*Options)) (*capture.Store, *httptest.Server) {
@@ -64,6 +65,26 @@ func waitForRecord(t *testing.T, store *capture.Store, id string) capture.Exchan
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+func inspectorDetail(t *testing.T, store *capture.Store, id string) string {
+	t.Helper()
+	handler, err := web.New(store, web.Info{}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	response, err := (&http.Client{Timeout: 5 * time.Second}).Get(server.URL + "/api/exchanges/" + url.PathEscape(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("inspector detail status = %d, body = %s", response.StatusCode, body)
+	}
+	return string(body)
 }
 
 type seenRequest struct {
@@ -512,31 +533,159 @@ func TestProviderHeadersAreForwarded(t *testing.T) {
 }
 
 func TestCustomCredentialHeader(t *testing.T) {
-	seen := make(chan [2]string, 1)
+	const (
+		queryMarker    = "QUERY_MARKER"
+		clientMarker   = "CLIENT_HEADER_MARKER"
+		responseMarker = "RESPONSE_HEADER_MARKER"
+	)
+	type seenHeaders struct {
+		query string
+		key   string
+		auth  string
+	}
+	seen := make(chan seenHeaders, 1)
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen <- [2]string{r.Header.Get("X-Api-Key"), r.Header.Get("Authorization")}
+		seen <- seenHeaders{
+			query: r.URL.RawQuery,
+			key:   r.Header.Get("X-Api-Key"),
+			auth:  r.Header.Get("Authorization"),
+		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Api-Key", responseMarker)
 		fmt.Fprint(w, `{}`)
 	})
-	_, server := setup(t, upstream, func(options *Options) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	store, server := setup(t, upstream, func(options *Options) {
 		options.UpstreamKey = "k"
 		options.UpstreamKeyHeader = "X-Api-Key"
+		options.Logger = logger
 	})
 
-	request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", strings.NewReader(`{"model":"m"}`))
+	request, _ := http.NewRequest(
+		http.MethodPost,
+		server.URL+"/v1/responses?foo=bar;api_key="+queryMarker,
+		strings.NewReader(`{"model":"m"}`),
+	)
 	request.Header.Set("Authorization", "Bearer placeholder")
+	request.Header.Set("X-Api-Key", clientMarker)
 	response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, _ := io.ReadAll(response.Body)
 	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.StatusCode, body)
+	}
+	if response.Header.Get("X-Api-Key") != responseMarker {
+		t.Fatalf("relayed response header = %q; the relay must stay transparent", response.Header.Get("X-Api-Key"))
+	}
 
 	got := <-seen
-	if got[0] != "k" {
-		t.Fatalf("upstream x-api-key = %q", got[0])
+	if got.query != "foo=bar;api_key="+queryMarker {
+		t.Fatalf("upstream query = %q; the original query must be forwarded", got.query)
 	}
-	if got[1] != "" {
-		t.Fatalf("client authorization leaked: %q", got[1])
+	if got.key != "k" {
+		t.Fatalf("upstream x-api-key = %q", got.key)
+	}
+	if got.auth != "" {
+		t.Fatalf("client authorization leaked upstream: %q", got.auth)
+	}
+
+	record := waitForRecord(t, store, response.Header.Get("X-Cake-Proxy-Exchange"))
+	if record.Query != "" {
+		t.Fatalf("stored malformed query = %q; want it omitted", record.Query)
+	}
+	if strings.Contains(record.UpstreamURL, queryMarker) {
+		t.Fatalf("upstream URL leaked the query marker: %q", record.UpstreamURL)
+	}
+	if got := record.RequestHeaders["X-Api-Key"]; len(got) != 1 || got[0] != "<redacted>" {
+		t.Fatalf("stored configured request header = %v", got)
+	}
+	if got := record.ResponseHeaders["X-Api-Key"]; len(got) != 1 || got[0] != "<redacted>" {
+		t.Fatalf("stored configured response header = %v", got)
+	}
+	if got := record.RequestHeaders["Authorization"]; len(got) != 1 || got[0] != "<redacted>" {
+		t.Fatalf("stored authorization = %v", got)
+	}
+
+	detail := inspectorDetail(t, store, record.ID)
+	for name, text := range map[string]string{
+		"inspector detail": detail,
+		"logs":             logs.String(),
+	} {
+		for _, marker := range []string{queryMarker, clientMarker, responseMarker} {
+			if strings.Contains(text, marker) {
+				t.Fatalf("%s leaked %q: %s", name, marker, text)
+			}
+		}
+	}
+}
+
+func TestUpstreamFailureRedactsTargetQuery(t *testing.T) {
+	const marker = "TRANSPORT_MARKER"
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	store, err := capture.New("", 10, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay, err := New(Options{
+		Upstream:     &url.URL{Scheme: "http", Host: "upstream.test"},
+		Store:        store,
+		MaxBodyBytes: 1 << 20,
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("dial %s failed", r.URL.String())
+	})
+	server := httptest.NewServer(relay)
+	defer server.Close()
+
+	response, err := (&http.Client{Timeout: 5 * time.Second}).Post(
+		server.URL+"/v1/chat/completions?api_key="+marker+"&foo=bar",
+		"application/json",
+		strings.NewReader(`{"model":"m"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	if response.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, body = %s", response.StatusCode, body)
+	}
+	if strings.Contains(string(body), marker) {
+		t.Fatalf("client error text leaked the marker: %s", body)
+	}
+
+	record := waitForRecord(t, store, response.Header.Get("X-Cake-Proxy-Exchange"))
+	if record.State != capture.StateError {
+		t.Fatalf("state = %q", record.State)
+	}
+	for name, text := range map[string]string{
+		"query":        record.Query,
+		"upstream URL": record.UpstreamURL,
+		"error":        record.Error,
+		"inspector":    inspectorDetail(t, store, record.ID),
+		"logs":         logs.String(),
+	} {
+		if strings.Contains(text, marker) {
+			t.Fatalf("%s leaked %q: %s", name, marker, text)
+		}
+	}
+	if record.Query != "api_key=redacted&foo=bar" {
+		t.Fatalf("query = %q", record.Query)
+	}
+	if !strings.Contains(record.Error, "api_key=redacted") {
+		t.Fatalf("error lost the sanitized cause: %q", record.Error)
+	}
+	if !strings.Contains(logs.String(), "api_key=redacted") {
+		t.Fatalf("log lost the sanitized cause: %s", logs.String())
 	}
 }
 
@@ -753,11 +902,42 @@ func TestRedactQuery(t *testing.T) {
 		"api_key=secret&foo=bar":         "api_key=redacted&foo=bar",
 		"token=a&key=b":                  "key=redacted&token=redacted",
 		"access_token=x&authorization=y": "access_token=redacted&authorization=redacted",
+		"foo=bar;api_key=secret":         "",
+		"api_key=%zz":                    "",
 	}
 	for input, want := range cases {
 		if got := redactQuery(input); got != want {
 			t.Errorf("redactQuery(%q) = %q, want %q", input, got, want)
 		}
+	}
+}
+
+func TestSanitizeErrorRedactsURLText(t *testing.T) {
+	target, err := url.Parse("http://upstream.test/v1/chat/completions?api_key=SECRET&foo=bar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []error{
+		&url.Error{Op: "Post", URL: target.String(), Err: errors.New("dial failed")},
+		fmt.Errorf("request to %s failed", target.String()),
+	}
+	for _, input := range cases {
+		got := sanitizeError(input, target)
+		if strings.Contains(got, "SECRET") {
+			t.Errorf("sanitizeError(%v) leaked the marker: %s", input, got)
+		}
+		if !strings.Contains(got, "api_key=redacted") {
+			t.Errorf("sanitizeError(%v) lost the sanitized query: %s", input, got)
+		}
+	}
+
+	malformed, err := url.Parse("http://upstream.test/v1/chat/completions?foo=bar;api_key=MALFORMED")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := sanitizeError(&url.Error{Op: "Post", URL: malformed.String(), Err: errors.New("dial failed")}, malformed)
+	if strings.Contains(got, "MALFORMED") {
+		t.Fatalf("sanitizeError leaked an unparseable query: %s", got)
 	}
 }
 

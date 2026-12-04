@@ -48,10 +48,14 @@ Cake requires a non-empty `api_key_env`, so the client sends a placeholder in
 the substitution mode. The upstream key is read from the environment at startup
 and is never stored. The store redacts `Authorization`, `Proxy-Authorization`,
 `Cookie`, `Set-Cookie`, `X-Api-Key`, `Api-Key`, `Openai-Api-Key`, `X-Auth-Token`,
-`X-Goog-Api-Key`, and `Anthropic-Api-Key`. Sensitive query parameters (`api_key`,
-`apikey`, `key`, `token`, `access_token`, `authorization`) are stored as
-`redacted`. Request and response bodies are stored verbatim; the UI and API are
-loopback-only.
+`X-Goog-Api-Key`, and `Anthropic-Api-Key`, plus the header named by
+`-upstream-key-header` even when it is not in that list. Sensitive query
+parameters (`api_key`, `apikey`, `key`, `token`, `access_token`,
+`authorization`) are stored as `redacted`. A query that `url.ParseQuery` cannot
+parse is omitted from stored metadata; the original query is still forwarded.
+Transport and request-build errors are rewritten with the target URL's query
+redacted before they reach the record, logs, or the client. Request and response
+bodies are stored verbatim; the UI and API are loopback-only.
 
 ## Streaming
 
@@ -144,7 +148,9 @@ authentication, so it is only appropriate on a trusted network.
 - `internal/proxy`: path mapping, header and credential handling, verbatim
   relay, incremental SSE delivery (the test blocks the upstream until the
   client has read the first event), error pass-through, oversize rejection,
-  redirect pass-through, query redaction, the stream event cap boundary, and an
-  omitted oversized frame followed by a terminal event.
+  redirect pass-through, query redaction, malformed-query omission,
+  transport-error URL redaction, the configured credential header, the stream
+  event cap boundary, and an omitted oversized frame followed by a terminal
+  event.
 - `internal/web`: index/assets, config, list/detail, clear, 404.
 - `cmd/cake-proxy`: listen validation and public base formatting.

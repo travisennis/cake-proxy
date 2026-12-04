@@ -170,13 +170,21 @@ func cloneHeader(in map[string][]string) map[string][]string {
 }
 
 // RedactHeaders copies headers for storage and removes credential values.
-func RedactHeaders(h http.Header) map[string][]string {
+// credentialHeaders names any additional headers that carry credentials, such
+// as a configured -upstream-key-header that is not in the fixed list.
+func RedactHeaders(h http.Header, credentialHeaders ...string) map[string][]string {
 	if len(h) == 0 {
 		return nil
 	}
+	extra := make(map[string]bool, len(credentialHeaders))
+	for _, name := range credentialHeaders {
+		if canonical := http.CanonicalHeaderKey(name); canonical != "" {
+			extra[canonical] = true
+		}
+	}
 	out := make(map[string][]string, len(h))
 	for k, vv := range h {
-		if isCredentialHeader(k) {
+		if isCredentialHeader(k) || extra[http.CanonicalHeaderKey(k)] {
 			out[k] = []string{"<redacted>"}
 			continue
 		}

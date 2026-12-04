@@ -141,6 +141,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	model, requestedStream := openai.ProbeRequest(body)
 	recordQuery := redactQuery(r.URL.RawQuery)
 	recordTarget := target
+	recordTarget.User = nil
 	recordTarget.RawQuery = recordQuery
 
 	exchangeID := p.store.Begin(capture.Meta{
@@ -151,15 +152,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		API:            api,
 		Model:          model,
 		Stream:         requestedStream,
-		RequestHeaders: capture.RedactHeaders(r.Header),
+		RequestHeaders: capture.RedactHeaders(r.Header, p.keyHeader),
 		RequestBody:    capture.FromBytes(body),
 	})
 	w.Header().Set("X-Cake-Proxy-Exchange", exchangeID)
 
 	upstreamRequest, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), bytes.NewReader(body))
 	if err != nil {
-		p.finishError(exchangeID, http.StatusInternalServerError, "build upstream request: "+err.Error())
-		http.Error(w, "cake-proxy: build upstream request", http.StatusInternalServerError)
+		message := "build upstream request: " + sanitizeError(err, &target)
+		p.finishError(exchangeID, http.StatusInternalServerError, message)
+		http.Error(w, "cake-proxy: "+message, http.StatusInternalServerError)
 		return
 	}
 	copyRequestHeaders(upstreamRequest.Header, r.Header)
@@ -185,8 +187,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, context.Canceled) {
 			status = 499
 		}
-		p.finishError(exchangeID, status, "upstream request failed: "+err.Error())
-		http.Error(w, "cake-proxy: upstream request failed: "+err.Error(), status)
+		message := "upstream request failed: " + sanitizeError(err, upstreamRequest.URL)
+		p.finishError(exchangeID, status, message)
+		http.Error(w, "cake-proxy: "+message, status)
 		return
 	}
 	defer response.Body.Close()
@@ -224,7 +227,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case relay.writeErr != nil:
 		state = capture.StateCanceled
-		recordError = "client write failed: " + relay.writeErr.Error()
+		recordError = "client write failed: " + sanitizeError(relay.writeErr, &target)
 	case errors.Is(relay.readErr, io.EOF):
 		// The whole upstream body was relayed.
 	case errors.Is(relay.readErr, context.Canceled) || errors.Is(relay.readErr, context.DeadlineExceeded):
@@ -232,13 +235,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		recordError = "client canceled the request"
 	case relay.readErr != nil:
 		state = capture.StateError
-		recordError = "read upstream response: " + relay.readErr.Error()
+		recordError = "read upstream response: " + sanitizeError(relay.readErr, &target)
 	}
 
 	p.store.Finish(exchangeID, capture.Finish{
 		State:           state,
 		Status:          response.StatusCode,
-		ResponseHeaders: capture.RedactHeaders(response.Header),
+		ResponseHeaders: capture.RedactHeaders(response.Header, p.keyHeader),
 		ResponseBody:    responseBody,
 		BodyTruncated:   relay.truncated,
 		Model:           analysis.Model,
@@ -252,6 +255,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) finishError(id string, status int, message string) {
+	p.log.Warn("proxy request failed", "id", id, "status", status, "error", message)
 	p.store.Finish(id, capture.Finish{
 		State:  capture.StateError,
 		Status: status,
@@ -446,7 +450,9 @@ func redactQuery(raw string) string {
 	}
 	values, err := url.ParseQuery(raw)
 	if err != nil {
-		return raw
+		// A partially parsed query can still contain a credential in a
+		// parameter that failed to parse. Omit it rather than guess.
+		return ""
 	}
 	changed := false
 	for key := range values {
@@ -460,6 +466,63 @@ func redactQuery(raw string) string {
 		return raw
 	}
 	return values.Encode()
+}
+
+// sanitizeError returns an error string safe for records, logs, and client
+// responses. Transport errors can embed the full request URL, including its
+// query, so a url.Error is rebuilt with a redacted URL and any remaining text
+// has the raw target and query replaced.
+func sanitizeError(err error, target *url.URL) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		inner := ""
+		if urlErr.Err != nil {
+			inner = sanitizeError(urlErr.Err, target)
+		}
+		op := urlErr.Op
+		if op == "" {
+			op = "request"
+		}
+		if inner == "" {
+			return fmt.Sprintf("%s %q", op, redactURL(urlErr.URL))
+		}
+		return fmt.Sprintf("%s %q: %s", op, redactURL(urlErr.URL), inner)
+	}
+	return sanitizeURLText(err.Error(), target)
+}
+
+func sanitizeURLText(text string, target *url.URL) string {
+	if target == nil {
+		return text
+	}
+	if raw := target.String(); raw != "" {
+		if safe := redactURL(raw); safe != raw {
+			text = strings.ReplaceAll(text, raw, safe)
+		}
+	}
+	if raw := target.RawQuery; raw != "" {
+		if safe := redactQuery(raw); safe != raw {
+			text = strings.ReplaceAll(text, raw, safe)
+		}
+	}
+	return text
+}
+
+func redactURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "<redacted-url>"
+	}
+	parsed.User = nil
+	parsed.Fragment = ""
+	parsed.RawQuery = redactQuery(parsed.RawQuery)
+	return parsed.String()
 }
 
 func looksLikeSSE(raw []byte) bool {

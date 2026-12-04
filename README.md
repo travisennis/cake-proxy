@@ -82,10 +82,14 @@ credential with the value of that environment variable. That lets cake keep a
 dummy `api_key_env` value while the real key never enters the cake process.
 
 The real key is never written to the capture store. Credential headers are
-stored as `<redacted>`, and sensitive query parameters (`api_key`, `key`,
-`token`, `access_token`, `authorization`) are stored as `redacted`. Request and
-response bodies are stored verbatim, so the store contains prompts, tool
-output, and model responses: treat it as sensitive.
+stored as `<redacted>`, including the header named by
+`-upstream-key-header`, and sensitive query parameters (`api_key`, `apikey`,
+`key`, `token`, `access_token`, `authorization`) are stored as `redacted`. A
+query that cannot be parsed is omitted from the record rather than stored raw;
+the original query still reaches the upstream. Errors that embed the target URL
+are rewritten with the redacted query before they are recorded, logged, or
+returned to the client. Request and response bodies are stored verbatim, so the
+store contains prompts, tool output, and model responses: treat it as sensitive.
 
 ## Endpoints and path mapping
 
