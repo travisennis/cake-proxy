@@ -363,17 +363,16 @@ func chatUsage(raw any) *capture.Usage {
 		return nil
 	}
 	usage := &capture.Usage{
-		InputTokens:  integer(obj["prompt_tokens"]),
-		OutputTokens: integer(obj["completion_tokens"]),
-		TotalTokens:  integer(obj["total_tokens"]),
-	}
-	if details := asMap(obj["prompt_tokens_details"]); details != nil {
-		usage.CachedInputTokens = integer(details["cached_tokens"])
+		InputTokens:       firstIntegerPtr(obj, "prompt_tokens", "input_tokens"),
+		OutputTokens:      firstIntegerPtr(obj, "completion_tokens", "output_tokens"),
+		TotalTokens:       integerPtr(obj["total_tokens"]),
+		CachedInputTokens: cachedInputTokens(obj, "prompt_tokens_details"),
 	}
 	if details := asMap(obj["completion_tokens_details"]); details != nil {
-		usage.ReasoningTokens = integer(details["reasoning_tokens"])
+		usage.ReasoningTokens = integerPtr(details["reasoning_tokens"])
 	}
-	if *usage == (capture.Usage{}) {
+	deriveInputFromPromptCache(obj, usage)
+	if usage.Empty() {
 		return nil
 	}
 	return usage
@@ -385,33 +384,63 @@ func responsesUsage(raw any) *capture.Usage {
 		return nil
 	}
 	usage := &capture.Usage{
-		InputTokens:  firstInteger(obj, "input_tokens", "prompt_tokens"),
-		OutputTokens: firstInteger(obj, "output_tokens", "completion_tokens"),
-		TotalTokens:  integer(obj["total_tokens"]),
-	}
-	if details := asMap(obj["input_tokens_details"]); details != nil {
-		usage.CachedInputTokens = integer(details["cached_tokens"])
-	} else if details := asMap(obj["prompt_tokens_details"]); details != nil {
-		usage.CachedInputTokens = integer(details["cached_tokens"])
+		InputTokens:       firstIntegerPtr(obj, "input_tokens", "prompt_tokens"),
+		OutputTokens:      firstIntegerPtr(obj, "output_tokens", "completion_tokens"),
+		TotalTokens:       integerPtr(obj["total_tokens"]),
+		CachedInputTokens: cachedInputTokens(obj, "input_tokens_details", "prompt_tokens_details"),
 	}
 	if details := asMap(obj["output_tokens_details"]); details != nil {
-		usage.ReasoningTokens = integer(details["reasoning_tokens"])
+		usage.ReasoningTokens = integerPtr(details["reasoning_tokens"])
 	} else if details := asMap(obj["completion_tokens_details"]); details != nil {
-		usage.ReasoningTokens = integer(details["reasoning_tokens"])
+		usage.ReasoningTokens = integerPtr(details["reasoning_tokens"])
 	}
-	if *usage == (capture.Usage{}) {
+	deriveInputFromPromptCache(obj, usage)
+	if usage.Empty() {
 		return nil
 	}
 	return usage
 }
 
-func firstInteger(obj map[string]any, keys ...string) int64 {
-	for _, key := range keys {
-		if value := integer(obj[key]); value != 0 {
-			return value
+// cachedInputTokens chooses one reported cache representation. The nested
+// API-specific detail wins over the DeepSeek top-level field; the first
+// present value, including an explicit zero, stops the search. They are
+// alternatives, never additive.
+func cachedInputTokens(obj map[string]any, detailsKeys ...string) *int64 {
+	for _, key := range detailsKeys {
+		if details := asMap(obj[key]); details != nil {
+			if cached := integerPtr(details["cached_tokens"]); cached != nil {
+				return cached
+			}
 		}
 	}
-	return 0
+	return integerPtr(obj["prompt_cache_hit_tokens"])
+}
+
+// deriveInputFromPromptCache fills a missing input count from DeepSeek's hit
+// and miss counts. A provider-reported input count always wins, so tokens are
+// never counted twice.
+func deriveInputFromPromptCache(obj map[string]any, usage *capture.Usage) {
+	if usage.InputTokens != nil {
+		return
+	}
+	hit := integerPtr(obj["prompt_cache_hit_tokens"])
+	miss := integerPtr(obj["prompt_cache_miss_tokens"])
+	if hit == nil || miss == nil {
+		return
+	}
+	input := *hit + *miss
+	usage.InputTokens = &input
+}
+
+func firstIntegerPtr(obj map[string]any, keys ...string) *int64 {
+	for _, key := range keys {
+		if value, ok := obj[key]; ok {
+			if parsed := integerPtr(value); parsed != nil {
+				return parsed
+			}
+		}
+	}
+	return nil
 }
 
 func decode(raw []byte) (any, bool) {
@@ -444,22 +473,25 @@ func asBool(value any) bool {
 	return flag
 }
 
-func integer(value any) int64 {
+func integerPtr(value any) *int64 {
+	var parsed int64
 	switch number := value.(type) {
 	case json.Number:
-		parsed, err := number.Int64()
+		converted, err := number.Int64()
 		if err != nil {
-			return 0
+			return nil
 		}
-		return parsed
+		parsed = converted
 	case float64:
-		return int64(number)
+		parsed = int64(number)
 	case int64:
-		return number
+		parsed = number
 	case int:
-		return int64(number)
+		parsed = int64(number)
+	default:
+		return nil
 	}
-	return 0
+	return &parsed
 }
 
 // textAccumulator bounds assembled output so a very long stream cannot grow

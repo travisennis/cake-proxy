@@ -89,6 +89,15 @@ func inspectorDetail(t *testing.T, store *capture.Store, id string) string {
 	return string(body)
 }
 
+func countPtr(value int64) *int64 { return &value }
+
+func countValue(value *int64) int64 {
+	if value == nil {
+		return -1
+	}
+	return *value
+}
+
 func inspectorExchange(t *testing.T, store *capture.Store, id string) capture.Exchange {
 	t.Helper()
 	var record capture.Exchange
@@ -114,7 +123,8 @@ func TestChatCompletionRelayAndCapture(t *testing.T) {
 			"id":"chatcmpl-1",
 			"model":"deepseek-v4.1-flash",
 			"choices":[{"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}],
-			"usage":{"prompt_tokens":11,"completion_tokens":2,"total_tokens":13}
+			"usage":{"prompt_tokens":11,"completion_tokens":2,"total_tokens":13,
+			         "prompt_tokens_details":{"cached_tokens":3}}
 		}`)
 	})
 	store, server := setup(t, upstream, func(options *Options) {
@@ -166,7 +176,8 @@ func TestChatCompletionRelayAndCapture(t *testing.T) {
 	if record.OutputText != "Hello" || record.FinishReason != "stop" {
 		t.Fatalf("output = %q, finish = %q", record.OutputText, record.FinishReason)
 	}
-	if record.Usage == nil || record.Usage.TotalTokens != 13 {
+	if record.Usage == nil || countValue(record.Usage.TotalTokens) != 13 ||
+		countValue(record.Usage.CachedInputTokens) != 3 {
 		t.Fatalf("usage = %#v", record.Usage)
 	}
 	if record.RequestHeaders["Authorization"][0] != "<redacted>" {
@@ -180,6 +191,72 @@ func TestChatCompletionRelayAndCapture(t *testing.T) {
 	}
 	if record.TerminalExpected != "" || record.TerminalEvent != "" {
 		t.Fatalf("non-stream terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
+	}
+}
+
+func TestNonStreamCacheUsagePresence(t *testing.T) {
+	tests := []struct {
+		name  string
+		usage string
+		want  *int64
+	}{
+		{
+			name:  "positive",
+			usage: `{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105,"prompt_tokens_details":{"cached_tokens":40}}`,
+			want:  countPtr(40),
+		},
+		{
+			name:  "explicit_zero",
+			usage: `{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105,"prompt_tokens_details":{"cached_tokens":0}}`,
+			want:  countPtr(0),
+		},
+		{
+			name:  "unreported",
+			usage: `{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105}`,
+		},
+		{
+			name:  "deepseek_hit_and_miss",
+			usage: `{"completion_tokens":5,"prompt_cache_hit_tokens":30,"prompt_cache_miss_tokens":70}`,
+			want:  countPtr(30),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"model":"m","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":%s}`, tc.usage)
+			})
+			store, server := setup(t, upstream, nil)
+			response, err := (&http.Client{Timeout: 5 * time.Second}).Post(
+				server.URL+"/v1/chat/completions",
+				"application/json",
+				strings.NewReader(`{"model":"m"}`),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.ReadAll(response.Body)
+			response.Body.Close()
+
+			record := waitForRecord(t, store, response.Header.Get("X-Cake-Proxy-Exchange"))
+			if record.Usage == nil || countValue(record.Usage.InputTokens) != 100 {
+				t.Fatalf("usage = %#v", record.Usage)
+			}
+			detail := inspectorDetail(t, store, record.ID)
+			if tc.want == nil {
+				if record.Usage.CachedInputTokens != nil || strings.Contains(detail, `"cached_input_tokens"`) {
+					t.Fatalf("cache = %#v, detail = %s", record.Usage.CachedInputTokens, detail)
+				}
+				return
+			}
+			if countValue(record.Usage.CachedInputTokens) != *tc.want {
+				t.Fatalf("cache = %#v, want %d", record.Usage.CachedInputTokens, *tc.want)
+			}
+			needle := `"cached_input_tokens":` + fmt.Sprint(*tc.want)
+			if !strings.Contains(detail, needle) {
+				t.Fatalf("detail does not contain %s: %s", needle, detail)
+			}
+		})
 	}
 }
 
@@ -259,7 +336,7 @@ func TestStreamingResponsesRelayAndCapture(t *testing.T) {
 	if record.OutputText != "Hello" || record.FinishReason != "completed" {
 		t.Fatalf("output = %q, finish = %q", record.OutputText, record.FinishReason)
 	}
-	if record.Usage == nil || record.Usage.InputTokens != 7 || record.Usage.OutputTokens != 2 {
+	if record.Usage == nil || countValue(record.Usage.InputTokens) != 7 || countValue(record.Usage.OutputTokens) != 2 {
 		t.Fatalf("usage = %#v", record.Usage)
 	}
 	if record.TerminalExpected != "response.completed" || record.TerminalEvent != "response.completed" {
@@ -357,7 +434,7 @@ func TestStreamCaptureBoundsRetainedBytesAndKeepsSummary(t *testing.T) {
 		t.Fatalf("omitted = %d, truncated = %v", record.EventsOmitted, record.EventsTruncated)
 	}
 	analysis := stream.analysis()
-	if analysis.FinishReason != "stop" || analysis.Usage == nil || analysis.Usage.InputTokens != 5 {
+	if analysis.FinishReason != "stop" || analysis.Usage == nil || countValue(analysis.Usage.InputTokens) != 5 {
 		t.Fatalf("analysis = %#v", analysis)
 	}
 }
@@ -582,7 +659,7 @@ func TestMislabeledSSERecognizedBeforeEOF(t *testing.T) {
 	if record.OutputText != "hi" || record.FinishReason != "stop" {
 		t.Fatalf("output = %q, finish = %q", record.OutputText, record.FinishReason)
 	}
-	if record.Usage == nil || record.Usage.InputTokens != 5 {
+	if record.Usage == nil || countValue(record.Usage.InputTokens) != 5 {
 		t.Fatalf("usage = %#v", record.Usage)
 	}
 	if record.TerminalExpected != "[DONE]" || record.TerminalEvent != "[DONE]" {
@@ -709,7 +786,7 @@ func TestMislabeledSSEOversizedFrameIsOmitted(t *testing.T) {
 	if record.EventsOmitted != 1 || !record.EventsTruncated {
 		t.Fatalf("omitted = %d, truncated = %v", record.EventsOmitted, record.EventsTruncated)
 	}
-	if record.Usage == nil || record.Usage.InputTokens != 10 || record.FinishReason != "stop" {
+	if record.Usage == nil || countValue(record.Usage.InputTokens) != 10 || record.FinishReason != "stop" {
 		t.Fatalf("usage = %#v, finish = %q", record.Usage, record.FinishReason)
 	}
 }
@@ -1315,6 +1392,8 @@ type streamFixture struct {
 	trailer       string
 	trailerEvents int
 	finish        string
+	cacheReported bool
+	cached        int64
 }
 
 var streamFixtures = []streamFixture{
@@ -1322,17 +1401,21 @@ var streamFixtures = []streamFixture{
 		name:          "chat_completions",
 		path:          "/v1/chat/completions",
 		filler:        "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n",
-		terminal:      "data: {\"model\":\"m\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n",
+		terminal:      "data: {\"model\":\"m\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
 		trailer:       "data: [DONE]\n\n",
 		trailerEvents: 1,
 		finish:        "stop",
+		cacheReported: true,
+		cached:        0,
 	},
 	{
-		name:     "responses",
-		path:     "/v1/responses",
-		filler:   "event: response.output_text.delta\ndata: {\"delta\":\"x\"}\n\n",
-		terminal: "event: response.completed\ndata: {\"response\":{\"model\":\"m\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n",
-		finish:   "completed",
+		name:          "responses",
+		path:          "/v1/responses",
+		filler:        "event: response.output_text.delta\ndata: {\"delta\":\"x\"}\n\n",
+		terminal:      "event: response.completed\ndata: {\"response\":{\"model\":\"m\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":5}}}}\n\n",
+		finish:        "completed",
+		cacheReported: true,
+		cached:        5,
 	},
 }
 
@@ -1373,8 +1456,15 @@ func assertStreamTerminal(t *testing.T, record capture.Exchange, fixture streamF
 	if !record.Stream || record.State != capture.StateComplete {
 		t.Fatalf("record state = %q, stream = %v", record.State, record.Stream)
 	}
-	if record.Usage == nil || record.Usage.InputTokens != 10 || record.Usage.OutputTokens != 2 {
+	if record.Usage == nil || countValue(record.Usage.InputTokens) != 10 || countValue(record.Usage.OutputTokens) != 2 {
 		t.Fatalf("usage = %#v", record.Usage)
+	}
+	if !fixture.cacheReported {
+		if record.Usage.CachedInputTokens != nil {
+			t.Fatalf("cache = %#v, want unreported", record.Usage.CachedInputTokens)
+		}
+	} else if countValue(record.Usage.CachedInputTokens) != fixture.cached {
+		t.Fatalf("cache = %#v, want %d", record.Usage.CachedInputTokens, fixture.cached)
 	}
 	if record.FinishReason != fixture.finish {
 		t.Fatalf("finish = %q, want %q", record.FinishReason, fixture.finish)
@@ -1519,7 +1609,7 @@ func TestOversizedStreamEventIsOmittedAndTerminalUsageSurvives(t *testing.T) {
 	if record.OutputText != "A" {
 		t.Fatalf("output = %q", record.OutputText)
 	}
-	if record.Usage == nil || record.Usage.InputTokens != 10 {
+	if record.Usage == nil || countValue(record.Usage.InputTokens) != 10 {
 		t.Fatalf("usage = %#v", record.Usage)
 	}
 	if record.FinishReason != "stop" {

@@ -179,7 +179,7 @@ func (s *Store) Finish(id string, fin Finish) {
 	record.ResponseBody = fin.ResponseBody
 	record.BodyTruncated = fin.BodyTruncated
 	record.Stream = fin.Stream
-	record.Usage = fin.Usage
+	record.Usage = cloneUsage(fin.Usage)
 	record.FinishReason = fin.FinishReason
 	record.OutputText = fin.OutputText
 	record.Error = fin.Error
@@ -244,10 +244,7 @@ func (s *Store) List() []Summary {
 			EventsTruncated:  record.EventsTruncated,
 			EventsOmitted:    record.EventsOmitted,
 		}
-		if record.Usage != nil {
-			usage := *record.Usage
-			summary.Usage = &usage
-		}
+		summary.Usage = cloneUsage(record.Usage)
 		out = append(out, summary)
 	}
 	return out

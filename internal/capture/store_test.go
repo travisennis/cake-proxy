@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -36,7 +37,7 @@ func finishTestExchange(store *Store, id string, output string) {
 		ResponseBody:     FromBytes([]byte(`{"ok":true}`)),
 		Model:            "m",
 		OutputText:       output,
-		Usage:            &Usage{InputTokens: 3, OutputTokens: 2, TotalTokens: 5},
+		Usage:            &Usage{InputTokens: countPtr(3), OutputTokens: countPtr(2), TotalTokens: countPtr(5)},
 		Headers:          10 * time.Millisecond,
 		TTFB:             25 * time.Millisecond,
 		FirstOutput:      30 * time.Millisecond,
@@ -71,7 +72,7 @@ func TestStoreLifecycle(t *testing.T) {
 	if record.TerminalExpected != "[DONE]" || record.TerminalEvent != "[DONE]" {
 		t.Fatalf("terminal = %q / %q", record.TerminalExpected, record.TerminalEvent)
 	}
-	if record.OutputText != "hi" || record.Usage == nil || record.Usage.TotalTokens != 5 {
+	if record.OutputText != "hi" || record.Usage == nil || countValue(record.Usage.TotalTokens) != 5 {
 		t.Fatalf("record = %#v", record)
 	}
 	if len(record.Events) != 1 {
@@ -128,6 +129,98 @@ func TestStorePersistsOmittedEvents(t *testing.T) {
 	record, ok := reloaded.Get(id)
 	if !ok || record.EventsOmitted != 2 || !record.EventsTruncated {
 		t.Fatalf("reloaded = %#v, %v", record, ok)
+	}
+}
+
+func TestStoreUsagePresencePersists(t *testing.T) {
+	dir := t.TempDir()
+	store := testStore(t, dir, 10)
+	finishWithUsage := func(name string, usage *Usage) string {
+		id := beginTestExchange(store, name)
+		store.Finish(id, Finish{State: StateComplete, Status: http.StatusOK, Usage: usage})
+		return id
+	}
+
+	positiveID := finishWithUsage("positive", &Usage{
+		InputTokens: countPtr(100), CachedInputTokens: countPtr(40),
+	})
+	zeroID := finishWithUsage("zero", &Usage{
+		InputTokens: countPtr(100), CachedInputTokens: countPtr(0),
+	})
+	missingID := finishWithUsage("missing", &Usage{
+		InputTokens: countPtr(100),
+	})
+
+	files := map[string]string{
+		positiveID: filepath.Join(dir, "exchanges", positiveID+".json"),
+		zeroID:     filepath.Join(dir, "exchanges", zeroID+".json"),
+		missingID:  filepath.Join(dir, "exchanges", missingID+".json"),
+	}
+	for id, path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(data)
+		switch id {
+		case positiveID:
+			if !strings.Contains(text, `"cached_input_tokens":40`) {
+				t.Fatalf("positive usage file = %s", text)
+			}
+		case zeroID:
+			if !strings.Contains(text, `"cached_input_tokens":0`) {
+				t.Fatalf("zero usage file = %s", text)
+			}
+		case missingID:
+			if strings.Contains(text, `"cached_input_tokens"`) {
+				t.Fatalf("missing cache count was persisted: %s", text)
+			}
+		}
+	}
+
+	reloaded := testStore(t, dir, 10)
+	checks := []struct {
+		id   string
+		want *int64
+	}{
+		{positiveID, countPtr(40)},
+		{zeroID, countPtr(0)},
+		{missingID, nil},
+	}
+	for _, check := range checks {
+		record, ok := reloaded.Get(check.id)
+		if !ok || record.Usage == nil {
+			t.Fatalf("reloaded %s = %#v, %v", check.id, record.Usage, ok)
+		}
+		if check.want == nil {
+			if record.Usage.CachedInputTokens != nil {
+				t.Fatalf("reloaded %s cache = %#v, want unreported", check.id, record.Usage.CachedInputTokens)
+			}
+		} else if countValue(record.Usage.CachedInputTokens) != *check.want {
+			t.Fatalf("reloaded %s cache = %#v, want %d", check.id, record.Usage.CachedInputTokens, *check.want)
+		}
+	}
+	for _, summary := range reloaded.List() {
+		if summary.ID == missingID && summary.Usage != nil && summary.Usage.CachedInputTokens != nil {
+			t.Fatalf("summary cache = %#v, want unreported", summary.Usage.CachedInputTokens)
+		}
+	}
+
+	legacyDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(legacyDir, "exchanges"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{"id":"legacy","started_at":"2026-12-01T00:00:00Z","state":"complete","usage":{"input_tokens":42}}`
+	if err := os.WriteFile(filepath.Join(legacyDir, "exchanges", "legacy.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyStore := testStore(t, legacyDir, 10)
+	legacyRecord, ok := legacyStore.Get("legacy")
+	if !ok || legacyRecord.Usage == nil || countValue(legacyRecord.Usage.InputTokens) != 42 {
+		t.Fatalf("legacy usage = %#v, %v", legacyRecord.Usage, ok)
+	}
+	if legacyRecord.Usage.CachedInputTokens != nil {
+		t.Fatalf("legacy cache = %#v, want unreported", legacyRecord.Usage.CachedInputTokens)
 	}
 }
 
@@ -243,6 +336,15 @@ func TestStoreClear(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("files remain: %v", entries)
 	}
+}
+
+func countPtr(value int64) *int64 { return &value }
+
+func countValue(value *int64) int64 {
+	if value == nil {
+		return -1
+	}
+	return *value
 }
 
 func TestRedactHeaders(t *testing.T) {

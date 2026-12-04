@@ -67,6 +67,9 @@ func TestIndexAndAssets(t *testing.T) {
 	if !strings.Contains(body, "terminal_expected") || !strings.Contains(body, "first_output_ms") {
 		t.Fatal("inspector does not render stream timing and terminal state")
 	}
+	if !strings.Contains(body, "cached_input_tokens") || !strings.Contains(body, "unreported") {
+		t.Fatal("inspector does not render cache presence")
+	}
 }
 
 func TestConfig(t *testing.T) {
@@ -98,7 +101,7 @@ func TestExchangeListAndDetail(t *testing.T) {
 		State:            capture.StateComplete,
 		Status:           http.StatusOK,
 		OutputText:       "hi",
-		Usage:            &capture.Usage{InputTokens: 1, OutputTokens: 1, TotalTokens: 2},
+		Usage:            &capture.Usage{InputTokens: countPtr(1), OutputTokens: countPtr(1), TotalTokens: countPtr(2)},
 		Headers:          12 * time.Millisecond,
 		TTFB:             20 * time.Millisecond,
 		FirstOutput:      30 * time.Millisecond,
@@ -118,7 +121,7 @@ func TestExchangeListAndDetail(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &list); err != nil {
 		t.Fatal(err)
 	}
-	if list.Count != 1 || list.Exchanges[0].ID != id || list.Exchanges[0].Usage.TotalTokens != 2 {
+	if list.Count != 1 || list.Exchanges[0].ID != id || countValue(list.Exchanges[0].Usage.TotalTokens) != 2 {
 		t.Fatalf("list = %#v", list)
 	}
 	if list.Exchanges[0].EventsOmitted != 2 || !list.Exchanges[0].EventsTruncated {
@@ -145,6 +148,77 @@ func TestExchangeListAndDetail(t *testing.T) {
 	if exchange.HeadersMS != 12 || exchange.LongestGapMS != 8 || exchange.TerminalExpected != "response.completed" {
 		t.Fatalf("exchange timing/terminal = %#v", exchange)
 	}
+}
+
+func TestUsagePresenceInAPI(t *testing.T) {
+	store, server := testServer(t)
+	add := func(name string, cached *int64) string {
+		id := store.Begin(capture.Meta{Method: "POST", Path: "/v1/chat/completions", API: "chat_completions", Model: name})
+		store.Finish(id, capture.Finish{
+			State:  capture.StateComplete,
+			Status: http.StatusOK,
+			Usage:  &capture.Usage{InputTokens: countPtr(100), CachedInputTokens: cached},
+		})
+		return id
+	}
+	positiveID := add("positive", countPtr(40))
+	zeroID := add("zero", countPtr(0))
+	missingID := add("missing", nil)
+
+	_, body := get(t, server.URL+"/api/exchanges")
+	var list struct {
+		Exchanges []struct {
+			ID    string         `json:"id"`
+			Usage map[string]any `json:"usage"`
+		} `json:"exchanges"`
+	}
+	if err := json.Unmarshal([]byte(body), &list); err != nil {
+		t.Fatal(err)
+	}
+	usages := make(map[string]map[string]any, len(list.Exchanges))
+	for _, item := range list.Exchanges {
+		usages[item.ID] = item.Usage
+	}
+	if usages[positiveID]["cached_input_tokens"] != float64(40) {
+		t.Fatalf("positive list usage = %#v", usages[positiveID])
+	}
+	if value, ok := usages[zeroID]["cached_input_tokens"]; !ok || value != float64(0) {
+		t.Fatalf("zero list usage = %#v (present %v)", usages[zeroID], ok)
+	}
+	if _, ok := usages[missingID]["cached_input_tokens"]; ok {
+		t.Fatalf("missing list usage = %#v", usages[missingID])
+	}
+
+	for _, check := range []struct {
+		id   string
+		want any
+		ok   bool
+	}{
+		{positiveID, float64(40), true},
+		{zeroID, float64(0), true},
+		{missingID, nil, false},
+	} {
+		_, body := get(t, server.URL+"/api/exchanges/"+check.id)
+		var detail struct {
+			Usage map[string]any `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(body), &detail); err != nil {
+			t.Fatal(err)
+		}
+		value, present := detail.Usage["cached_input_tokens"]
+		if present != check.ok || (check.ok && value != check.want) {
+			t.Fatalf("detail %s usage = %#v", check.id, detail.Usage)
+		}
+	}
+}
+
+func countPtr(value int64) *int64 { return &value }
+
+func countValue(value *int64) int64 {
+	if value == nil {
+		return -1
+	}
+	return *value
 }
 
 func TestMissingExchange(t *testing.T) {

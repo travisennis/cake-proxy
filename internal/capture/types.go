@@ -23,13 +23,20 @@ const MaxEventBytes = 1 << 20
 const MaxRetainedEventBytes = 32 << 20
 
 // Usage is the provider-reported token usage, normalized across the Chat
-// Completions and Responses APIs.
+// Completions and Responses APIs. Each count is optional so an explicit zero
+// remains distinguishable from a field the provider did not report.
 type Usage struct {
-	InputTokens       int64 `json:"input_tokens,omitempty"`
-	OutputTokens      int64 `json:"output_tokens,omitempty"`
-	TotalTokens       int64 `json:"total_tokens,omitempty"`
-	CachedInputTokens int64 `json:"cached_input_tokens,omitempty"`
-	ReasoningTokens   int64 `json:"reasoning_tokens,omitempty"`
+	InputTokens       *int64 `json:"input_tokens,omitempty"`
+	OutputTokens      *int64 `json:"output_tokens,omitempty"`
+	TotalTokens       *int64 `json:"total_tokens,omitempty"`
+	CachedInputTokens *int64 `json:"cached_input_tokens,omitempty"`
+	ReasoningTokens   *int64 `json:"reasoning_tokens,omitempty"`
+}
+
+// Empty reports whether no usage count was reported.
+func (u *Usage) Empty() bool {
+	return u == nil || (u.InputTokens == nil && u.OutputTokens == nil &&
+		u.TotalTokens == nil && u.CachedInputTokens == nil && u.ReasoningTokens == nil)
 }
 
 // Body is a captured payload. Valid JSON is kept as raw JSON so the UI can
@@ -166,11 +173,29 @@ func (e *Exchange) clone() Exchange {
 	if e.Events != nil {
 		out.Events = append([]Event(nil), e.Events...)
 	}
-	if e.Usage != nil {
-		usage := *e.Usage
-		out.Usage = &usage
-	}
+	out.Usage = cloneUsage(e.Usage)
 	return out
+}
+
+func cloneUsage(in *Usage) *Usage {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.InputTokens = cloneInt64(in.InputTokens)
+	out.OutputTokens = cloneInt64(in.OutputTokens)
+	out.TotalTokens = cloneInt64(in.TotalTokens)
+	out.CachedInputTokens = cloneInt64(in.CachedInputTokens)
+	out.ReasoningTokens = cloneInt64(in.ReasoningTokens)
+	return &out
+}
+
+func cloneInt64(in *int64) *int64 {
+	if in == nil {
+		return nil
+	}
+	value := *in
+	return &value
 }
 
 func cloneHeader(in map[string][]string) map[string][]string {

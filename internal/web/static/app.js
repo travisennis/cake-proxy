@@ -127,7 +127,7 @@ async function poll() {
     if (state.selectedId) {
       const summary = state.summaries.find((item) => item.id === state.selectedId);
       const sig = summary
-        ? `${summary.state}|${summary.status}|${summary.duration_ms}|${summary.output_chars}`
+        ? `${summary.state}|${summary.status}|${summary.duration_ms}|${summary.output_chars}|${usageSignature(summary.usage)}`
         : 'missing';
       if (!summary || summary.state === 'in_flight' || sig !== state.summarySig) {
         state.summarySig = sig;
@@ -183,6 +183,7 @@ function recordSignature(record) {
     (record.output_text || '').length,
     record.response_body ? 1 : 0,
     record.error || '',
+    usageSignature(record.usage),
   ].join('|');
 }
 
@@ -266,8 +267,10 @@ function summaryRow(summary) {
 function summaryMeta(summary) {
   const parts = [];
   if (summary.usage) {
-    parts.push('in ' + formatCount(summary.usage.input_tokens));
-    parts.push('out ' + formatCount(summary.usage.output_tokens));
+    if (hasCount(summary.usage.input_tokens)) parts.push('in ' + formatCount(summary.usage.input_tokens));
+    if (hasCount(summary.usage.output_tokens)) parts.push('out ' + formatCount(summary.usage.output_tokens));
+    const cache = cacheUsage(summary.usage);
+    if (cache) parts.push('cached ' + cache.text);
   }
   if (summary.duration_ms) parts.push(formatDuration(summary.duration_ms));
   if (summary.finish_reason) parts.push(summary.finish_reason);
@@ -377,15 +380,20 @@ function detailHead(record) {
 
   const chips = [];
   if (record.usage) {
-    chips.push(chip('input', formatCount(record.usage.input_tokens)));
-    chips.push(chip('output', formatCount(record.usage.output_tokens)));
-    if (record.usage.total_tokens) chips.push(chip('total', formatCount(record.usage.total_tokens)));
-    if (record.usage.reasoning_tokens) {
+    if (hasCount(record.usage.input_tokens)) {
+      chips.push(chip('input', formatCount(record.usage.input_tokens)));
+    }
+    if (hasCount(record.usage.output_tokens)) {
+      chips.push(chip('output', formatCount(record.usage.output_tokens)));
+    }
+    if (hasCount(record.usage.total_tokens)) {
+      chips.push(chip('total', formatCount(record.usage.total_tokens)));
+    }
+    if (hasCount(record.usage.reasoning_tokens)) {
       chips.push(chip('reasoning', formatCount(record.usage.reasoning_tokens)));
     }
-    if (record.usage.cached_input_tokens) {
-      chips.push(chip('cached', formatCount(record.usage.cached_input_tokens)));
-    }
+    const cache = cacheUsage(record.usage);
+    if (cache) chips.push(chip('cached', cache.text, cache.tone));
   }
   if (record.finish_reason) chips.push(chip('finish', record.finish_reason));
   if (record.terminal_expected) {
@@ -1088,11 +1096,52 @@ function previewValue(value) {
   return flat.length > 110 ? flat.slice(0, 110) + '…' : flat;
 }
 
+function hasCount(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function formatCount(value) {
   const number = Number(value) || 0;
   if (number < 1000) return String(number);
   if (number < 1000000) return (number / 1000).toFixed(number < 10000 ? 2 : 1) + 'k';
   return (number / 1000000).toFixed(2) + 'M';
+}
+
+function formatPercent(part, whole) {
+  if (!hasCount(part) || !hasCount(whole) || whole <= 0) return '';
+  const percent = (part / whole) * 100;
+  if (percent > 0 && percent < 1) return '<1%';
+  return Math.round(percent) + '%';
+}
+
+function cacheUsage(usage) {
+  if (!usage) return null;
+  if (!hasCount(usage.cached_input_tokens)) return { text: 'unreported', tone: '' };
+  const cached = usage.cached_input_tokens;
+  if (!hasCount(usage.input_tokens)) {
+    return { text: formatCount(cached) + ' / input unreported', tone: '' };
+  }
+  const input = usage.input_tokens;
+  if (input <= 0) {
+    return { text: formatCount(cached) + ' / ' + formatCount(input), tone: '' };
+  }
+  return {
+    text: formatCount(cached) + ' / ' + formatCount(input) + ' (' + formatPercent(cached, input) + ')',
+    tone: cached > 0 ? 'good' : '',
+  };
+}
+
+function usageSignature(usage) {
+  if (!usage) return '';
+  return [
+    usage.input_tokens,
+    usage.output_tokens,
+    usage.total_tokens,
+    usage.cached_input_tokens,
+    usage.reasoning_tokens,
+  ]
+    .map((value) => (hasCount(value) ? value : '-'))
+    .join(',');
 }
 
 function formatDuration(ms) {

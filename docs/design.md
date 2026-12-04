@@ -99,6 +99,31 @@ events count as terminal. A clean EOF with no terminal event leaves `state`
 complete, the HTTP status and provider finish reason unchanged, and the missing
 terminal visible.
 
+## Usage and cache
+
+Usage counts are optional in the recorded JSON. A provider-reported zero is
+kept as `0`; an omitted count stays absent. That distinction survives decoding,
+the record, list summaries, detail JSON, and a store reload, so an older record
+without a cache count displays `unreported` rather than `0`.
+
+The input denominator is `input_tokens` for Responses and `prompt_tokens` for
+Chat Completions, with the other name as a fallback. Cached input uses the
+first present representation in this order:
+
+- Responses: `input_tokens_details.cached_tokens`, then
+  `prompt_tokens_details.cached_tokens`, then DeepSeek's
+  `prompt_cache_hit_tokens`.
+- Chat Completions: `prompt_tokens_details.cached_tokens`, then DeepSeek's
+  `prompt_cache_hit_tokens`.
+
+An explicit zero in an earlier representation stops the search. Overlapping
+representations are alternatives and are never summed. If the input count is
+absent and both `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens` are
+present, input is derived once as their sum; a provider-reported input count
+always wins, so no token is counted twice. The inspector shows cached / input
+and a percentage when input is positive. A reported cache zero stays `0`, while
+an omitted count shows `unreported`.
+
 ## Record schema
 
 One JSON file per finished exchange at `<data-dir>/exchanges/<id>.json`. The
@@ -119,7 +144,8 @@ top-level fields:
 | `events` | parsed stream events, `{name,data}` each |
 | `events_truncated`, `body_truncated` | capture caps hit |
 | `events_omitted` | streamed events or frames dropped by the capture caps |
-| `model`, `usage`, `finish_reason`, `output_text` | best-effort summary |
+| `usage` | optional provider counts; a reported zero is kept and an omitted count is absent |
+| `model`, `finish_reason`, `output_text` | best-effort summary |
 | `error` | proxy or relay failure text |
 
 `GET /api/exchanges` returns list summaries newest first.
@@ -161,10 +187,12 @@ authentication, so it is only appropriate on a trusted network.
 - `internal/sse`: chunk boundaries, CRLF, multi-line data, comments, flush,
   and omitting an oversized frame through its event boundary.
 - `internal/openai`: sample bodies and event sequences for both APIs, plus the
-  bounded incremental stream summary, meaningful-output detection, and terminal
-  signal names.
+  bounded incremental stream summary, meaningful-output detection, terminal
+  signal names, cache presence, DeepSeek hit/miss derivation, and cache
+  precedence for overlapping representations.
 - `internal/capture`: lifecycle, persistence, interrupted records, retention,
-  redaction, omitted-event counts, and live response/timing fields.
+  redaction, omitted-event counts, live response/timing fields, and cache
+  presence through a reload including legacy records.
 - `internal/proxy`: path mapping, header and credential handling, verbatim
   relay, incremental SSE delivery (the test blocks the upstream until the
   client has read the first event), early recognition of a mislabeled stream

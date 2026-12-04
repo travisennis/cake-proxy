@@ -58,15 +58,18 @@ go install github.com/travisennis/cake-proxy/cmd/cake-proxy@v0.1.0
 
 ## What the inspector shows
 
-- one row per request, newest first, with status, API, model, token usage, and
-  duration; in-flight rows update while the provider streams
+- one row per request, newest first, with status, API, model, token usage
+  (including cached/input), and duration; in-flight rows update while the
+  provider streams
 - the full request body rendered as messages and tool calls, plus the raw JSON
 - the assembled response, the raw body for non-streamed responses, and the
   streamed events with their exact JSON payloads
 - request and response headers with credentials redacted
-- provider-reported usage, finish reason, response-header / first-byte /
-  first-output timing, the longest gap between stream events, and the expected
-  versus observed terminal signal
+- provider-reported usage including cached input / input tokens and their share
+  when input is positive; a reported zero stays visible while a missing cache
+  count reads `unreported`
+- finish reason, response-header / first-byte / first-output timing, the longest
+  gap between stream events, and the expected versus observed terminal signal
 - capture truncation markers, including how many streamed events were omitted
 - the final model, usage, and finish reason even when a long stream exceeds
   the retained-event caps
@@ -133,6 +136,15 @@ output, and the longest gap between events, plus the endpoint's expected termina
 signal and the one that arrived. Relay state, HTTP status, and provider outcome
 stay separate: an EOF after a clean HTTP response can complete the relay while
 the expected terminal event is still missing.
+
+Usage counts preserve provider presence. An explicit zero is stored and shown
+as `0`; a count the provider omitted stays absent, so a legacy record with no
+cache count shows `unreported`. Cached input is read from the API-specific
+`*_tokens_details.cached_tokens` first, then DeepSeek's
+`prompt_cache_hit_tokens`; the first present field wins, including zero, and
+overlapping representations are never added together. If input is missing and
+both DeepSeek hit/miss counts are present, input is their sum. The inspector
+shows cached / input and a percentage only when input is positive.
 
 ## Troubleshooting
 
