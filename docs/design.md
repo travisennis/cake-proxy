@@ -31,8 +31,9 @@ tools, transform prompts, or retry requests.
 7. The upstream response status and headers are copied back. SSE responses
    have `Content-Length` removed.
 8. Bytes are relayed as they arrive. SSE chunks are fed to an incremental
-   parser and flushed immediately. The relay keeps a capped copy of the body,
-   plus capped parsed events.
+   parser and flushed immediately. Every parsed event updates an incremental
+   analyzer before the retention decision; the relay keeps a capped copy of
+   the body plus capped parsed events.
 9. On completion the record is summarized (model, usage, finish reason, output
    text), marked `complete`, `canceled`, or `error`, and written to disk.
 
@@ -68,6 +69,15 @@ starts with `data:` or `event:`, the proxy parses it as SSE after the fact,
 stores the events, and marks the record as streamed. This mirrors Cake's own
 fallback body sniffing.
 
+Every parsed event reaches an incremental analyzer before retention, so the
+final model, usage, finish reason, and output text are recorded even after the
+event cap is full. Retained events are bounded by count (20,000), total payload
+(32 MiB), and one frame's payload (1 MiB). A frame over the per-frame budget is
+skipped through its next event boundary while the original bytes continue to
+the client, and the omission is counted in the record. The parser never buffers
+more than the current frame budget, so an individual unfinished event cannot
+grow without bound.
+
 ## Record schema
 
 One JSON file per finished exchange at `<data-dir>/exchanges/<id>.json`. The
@@ -85,6 +95,7 @@ top-level fields:
 | `request_body`, `response_body` | `{json}` when the payload is JSON, else `{text}` |
 | `events` | parsed stream events, `{name,data}` each |
 | `events_truncated`, `body_truncated` | capture caps hit |
+| `events_omitted` | streamed events or frames dropped by the capture caps |
 | `model`, `usage`, `finish_reason`, `output_text` | best-effort summary |
 | `error` | proxy or relay failure text |
 
@@ -103,8 +114,9 @@ newest `-keep` finished exchanges are retained (`0` keeps all, default 200).
 In-flight records are never pruned. A record left `in_flight` by a crash is
 loaded as `interrupted` and kept until retention removes it.
 
-Event capture stops at 20,000 events per exchange and body capture stops at
-`-max-body-mb`; both are marked in the record. Relaying never stops at those
+Event capture stops at 20,000 events, 32 MiB of retained event payload, or a
+1 MiB single frame; body capture stops at `-max-body-mb`. Omitted events are
+counted, and every cap is marked in the record. Relaying never stops at those
 caps.
 
 ## UI
@@ -123,13 +135,16 @@ authentication, so it is only appropriate on a trusted network.
 
 ## Testing
 
-- `internal/sse`: chunk boundaries, CRLF, multi-line data, comments, flush.
-- `internal/openai`: sample bodies and event sequences for both APIs.
+- `internal/sse`: chunk boundaries, CRLF, multi-line data, comments, flush,
+  and omitting an oversized frame through its event boundary.
+- `internal/openai`: sample bodies and event sequences for both APIs, plus the
+  bounded incremental stream summary.
 - `internal/capture`: lifecycle, persistence, interrupted records, retention,
-  redaction.
+  redaction, and omitted-event counts.
 - `internal/proxy`: path mapping, header and credential handling, verbatim
   relay, incremental SSE delivery (the test blocks the upstream until the
   client has read the first event), error pass-through, oversize rejection,
-  redirect pass-through, and query redaction.
+  redirect pass-through, query redaction, the stream event cap boundary, and an
+  omitted oversized frame followed by a terminal event.
 - `internal/web`: index/assets, config, list/detail, clear, 404.
 - `cmd/cake-proxy`: listen validation and public base formatting.

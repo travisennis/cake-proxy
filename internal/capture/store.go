@@ -94,27 +94,36 @@ func (s *Store) Begin(meta Meta) string {
 }
 
 // AppendEvent adds one streamed event. It never grows a record past MaxEvents.
-func (s *Store) AppendEvent(id string, event Event) {
+// It reports whether the event was retained; an event rejected by the cap is
+// counted as omitted.
+func (s *Store) AppendEvent(id string, event Event) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	record, ok := s.records[id]
 	if !ok {
-		return
+		return false
 	}
 	if len(record.Events) >= MaxEvents {
 		record.EventsTruncated = true
-		return
+		record.EventsOmitted++
+		return false
 	}
 	record.Events = append(record.Events, event)
+	return true
 }
 
-// MarkEventsTruncated flags an exchange whose streamed events exceeded the cap
-// before they reached AppendEvent.
-func (s *Store) MarkEventsTruncated(id string) {
+// OmitEvents records n streamed events that were not retained, either because
+// the per-exchange cap was reached or because the relay or parser dropped an
+// oversized frame before it could be stored.
+func (s *Store) OmitEvents(id string, n int) {
+	if n <= 0 {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if record, ok := s.records[id]; ok {
 		record.EventsTruncated = true
+		record.EventsOmitted += n
 	}
 }
 
@@ -175,19 +184,21 @@ func (s *Store) List() []Summary {
 			continue
 		}
 		summary := Summary{
-			ID:           record.ID,
-			StartedAt:    record.StartedAt,
-			State:        record.State,
-			Method:       record.Method,
-			Path:         record.Path,
-			API:          record.API,
-			Model:        record.Model,
-			Status:       record.Status,
-			Stream:       record.Stream,
-			DurationMS:   record.DurationMS,
-			TTFBMS:       record.TTFBMS,
-			FinishReason: record.FinishReason,
-			OutputChars:  len(record.OutputText),
+			ID:              record.ID,
+			StartedAt:       record.StartedAt,
+			State:           record.State,
+			Method:          record.Method,
+			Path:            record.Path,
+			API:             record.API,
+			Model:           record.Model,
+			Status:          record.Status,
+			Stream:          record.Stream,
+			DurationMS:      record.DurationMS,
+			TTFBMS:          record.TTFBMS,
+			FinishReason:    record.FinishReason,
+			OutputChars:     len(record.OutputText),
+			EventsTruncated: record.EventsTruncated,
+			EventsOmitted:   record.EventsOmitted,
 		}
 		if record.Usage != nil {
 			usage := *record.Usage

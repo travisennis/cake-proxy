@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/travisennis/cake-proxy/internal/capture"
@@ -135,6 +136,56 @@ func TestAnalyzeResponsesEvents(t *testing.T) {
 	}
 	if analysis.Usage == nil || analysis.Usage.InputTokens != 9 || analysis.Usage.OutputTokens != 2 {
 		t.Fatalf("usage = %#v", analysis.Usage)
+	}
+}
+
+func TestStreamAnalyzerKeepsFinalUsageBeyondEventCap(t *testing.T) {
+	analyzer := NewStreamAnalyzer(APIChatCompletions)
+	for i := 0; i < capture.MaxEvents*2; i++ {
+		analyzer.Observe(capture.Event{Data: map[string]any{
+			"choices": []any{map[string]any{
+				"delta": map[string]any{"content": "x"},
+			}},
+		}})
+	}
+	analyzer.Observe(capture.Event{Data: map[string]any{
+		"model": "m",
+		"choices": []any{map[string]any{
+			"delta":         map[string]any{},
+			"finish_reason": "stop",
+		}},
+		"usage": map[string]any{
+			"prompt_tokens":     float64(120),
+			"completion_tokens": float64(2),
+			"total_tokens":      float64(122),
+		},
+	}})
+
+	analysis := analyzer.Analysis()
+	if analysis.Model != "m" || analysis.FinishReason != "stop" {
+		t.Fatalf("analysis = %#v", analysis)
+	}
+	if analysis.Usage == nil || analysis.Usage.InputTokens != 120 || analysis.Usage.OutputTokens != 2 {
+		t.Fatalf("usage = %#v", analysis.Usage)
+	}
+	if len(analysis.OutputText) > outputTextLimit+len("\n… [truncated]") {
+		t.Fatalf("output text grew to %d bytes", len(analysis.OutputText))
+	}
+}
+
+func TestStreamAnalyzerBoundsOutputText(t *testing.T) {
+	analyzer := NewStreamAnalyzer(APIResponses)
+	analyzer.Observe(capture.Event{
+		Name: "response.output_text.delta",
+		Data: map[string]any{"delta": strings.Repeat("x", outputTextLimit*2)},
+	})
+
+	text := analyzer.Analysis().OutputText
+	if !strings.HasSuffix(text, "… [truncated]") {
+		t.Fatalf("output text does not end with the truncation marker: %q", text[len(text)-32:])
+	}
+	if len(text) > outputTextLimit+len("\n… [truncated]") {
+		t.Fatalf("output text grew to %d bytes", len(text))
 	}
 }
 

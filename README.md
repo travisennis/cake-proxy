@@ -65,7 +65,9 @@ go install github.com/travisennis/cake-proxy/cmd/cake-proxy@v0.1.0
   streamed events with their exact JSON payloads
 - request and response headers with credentials redacted
 - provider-reported usage, finish reason, time to first byte, and capture
-  truncation markers
+  truncation markers, including how many streamed events were omitted
+- the final model, usage, and finish reason even when a long stream exceeds
+  the retained-event caps
 
 Everything is local. The UI has no authentication, so the proxy binds
 `127.0.0.1` and refuses a non-loopback address unless `-allow-remote` is set.
@@ -110,6 +112,11 @@ Finished exchanges are written as one JSON document each under
 override). The default retains the newest 200 finished exchanges; use `-keep 0`
 to keep all or a smaller number to bound disk use. Set `-data-dir ""` for a
 memory-only run. Files are created with mode `0600` in a `0700` directory.
+
+Streamed events are retained up to 20,000 events, 32 MiB of event payload, and
+1 MiB per event. Every parsed event still updates the summary, so the final
+model, usage, and finish reason survive those caps; omitted events are counted
+in the record and shown in the inspector.
 
 ## Troubleshooting
 

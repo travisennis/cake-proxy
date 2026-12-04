@@ -40,23 +40,26 @@ func ProbeRequest(body []byte) (model string, stream bool) {
 // Analyze summarizes a complete response, from a non-streaming body or from
 // the events captured off a stream.
 func Analyze(api string, body capture.Body, events []capture.Event) Analysis {
-	var analysis Analysis
 	switch api {
 	case APIChatCompletions:
 		if len(body.JSON) > 0 {
-			analysis = analyzeChatBody(body.JSON)
-		} else {
-			analysis = analyzeChatEvents(events)
+			return analyzeChatBody(body.JSON)
 		}
+		return analyzeEvents(NewStreamAnalyzer(APIChatCompletions), events)
 	case APIResponses:
 		if len(body.JSON) > 0 {
-			analysis = analyzeResponsesBody(body.JSON)
-		} else {
-			analysis = analyzeResponsesEvents(events)
+			return analyzeResponsesBody(body.JSON)
 		}
+		return analyzeEvents(NewStreamAnalyzer(APIResponses), events)
 	}
-	analysis.OutputText = truncateText(analysis.OutputText)
-	return analysis
+	return Analysis{}
+}
+
+func analyzeEvents(analyzer *StreamAnalyzer, events []capture.Event) Analysis {
+	for _, event := range events {
+		analyzer.Observe(event)
+	}
+	return analyzer.Analysis()
 }
 
 func analyzeChatBody(raw json.RawMessage) Analysis {
@@ -74,7 +77,7 @@ func analyzeChatBody(raw json.RawMessage) Analysis {
 		choice := asMap(choices[0])
 		analysis.FinishReason = str(choice["finish_reason"])
 		if message := asMap(choice["message"]); message != nil {
-			var text strings.Builder
+			var text textAccumulator
 			appendContent(&text, message["content"])
 			analysis.OutputText = text.String()
 		}
@@ -82,32 +85,119 @@ func analyzeChatBody(raw json.RawMessage) Analysis {
 	return analysis
 }
 
-func analyzeChatEvents(events []capture.Event) Analysis {
-	var analysis Analysis
-	var text strings.Builder
-	for _, event := range events {
-		data, ok := event.Data.(map[string]any)
-		if !ok {
-			continue
+// StreamAnalyzer incrementally summarizes a streamed response. The relay
+// observes every parsed event, including events beyond the capture caps, so
+// the final model, usage, finish reason, and output text survive a bounded
+// event store.
+type StreamAnalyzer struct {
+	api string
+
+	model        string
+	finishReason string
+	usage        *capture.Usage
+
+	chatText textAccumulator
+
+	responsesText     textAccumulator
+	responsesFallback textAccumulator
+	sawDelta          bool
+}
+
+// NewStreamAnalyzer returns an analyzer for one of the API constants.
+func NewStreamAnalyzer(api string) *StreamAnalyzer {
+	return &StreamAnalyzer{api: api}
+}
+
+// Observe adds one parsed event to the summary.
+func (a *StreamAnalyzer) Observe(event capture.Event) {
+	data, ok := event.Data.(map[string]any)
+	if !ok {
+		return
+	}
+	switch a.api {
+	case APIChatCompletions:
+		a.observeChat(data)
+	case APIResponses:
+		a.observeResponses(event.Name, data)
+	}
+}
+
+// Analysis returns the summary observed so far.
+func (a *StreamAnalyzer) Analysis() Analysis {
+	analysis := Analysis{
+		Model:        a.model,
+		FinishReason: a.finishReason,
+		Usage:        a.usage,
+	}
+	if a.api == APIResponses {
+		text := a.responsesText.String()
+		if text == "" {
+			text = a.responsesFallback.String()
 		}
-		if model := str(data["model"]); model != "" {
-			analysis.Model = model
+		analysis.OutputText = text
+	} else {
+		analysis.OutputText = a.chatText.String()
+	}
+	return analysis
+}
+
+func (a *StreamAnalyzer) observeChat(data map[string]any) {
+	if model := str(data["model"]); model != "" {
+		a.model = model
+	}
+	if usage := chatUsage(data["usage"]); usage != nil {
+		a.usage = usage
+	}
+	for _, rawChoice := range asSlice(data["choices"]) {
+		choice := asMap(rawChoice)
+		if finish := str(choice["finish_reason"]); finish != "" {
+			a.finishReason = finish
 		}
-		if usage := chatUsage(data["usage"]); usage != nil {
-			analysis.Usage = usage
-		}
-		for _, rawChoice := range asSlice(data["choices"]) {
-			choice := asMap(rawChoice)
-			if finish := str(choice["finish_reason"]); finish != "" {
-				analysis.FinishReason = finish
-			}
-			if delta := asMap(choice["delta"]); delta != nil {
-				appendContent(&text, delta["content"])
-			}
+		if delta := asMap(choice["delta"]); delta != nil {
+			appendContent(&a.chatText, delta["content"])
 		}
 	}
-	analysis.OutputText = text.String()
-	return analysis
+}
+
+func (a *StreamAnalyzer) observeResponses(name string, data map[string]any) {
+	switch name {
+	case "response.created", "response.in_progress", "response.completed",
+		"response.incomplete", "response.failed":
+		response := asMap(data["response"])
+		if response == nil {
+			response = data
+		}
+		if model := str(response["model"]); model != "" {
+			a.model = model
+		}
+		if usage := responsesUsage(response["usage"]); usage != nil {
+			a.usage = usage
+		}
+		if status := responseStatus(response); status != "" {
+			a.finishReason = status
+		}
+		if errorObject := asMap(response["error"]); errorObject != nil && str(errorObject["message"]) != "" {
+			a.finishReason = "failed"
+		}
+	case "response.output_text.delta":
+		if delta := str(data["delta"]); delta != "" {
+			a.responsesText.WriteString(delta)
+			a.sawDelta = true
+		}
+	case "response.refusal.delta":
+		if delta := str(data["delta"]); delta != "" {
+			a.responsesText.WriteString(delta)
+			a.sawDelta = true
+		}
+	case "response.output_text.done":
+		if !a.sawDelta {
+			a.responsesText.WriteString(str(data["text"]))
+		}
+	case "response.output_item.done":
+		if !a.sawDelta {
+			appendResponseItem(&a.responsesFallback, data["item"])
+		}
+	}
 }
 
 func analyzeResponsesBody(raw json.RawMessage) Analysis {
@@ -122,7 +212,7 @@ func analyzeResponsesBody(raw json.RawMessage) Analysis {
 	}
 	analysis.FinishReason = responseStatus(obj)
 	if len(asSlice(obj["output"])) > 0 {
-		var text strings.Builder
+		var text textAccumulator
 		for _, item := range asSlice(obj["output"]) {
 			appendResponseItem(&text, item)
 		}
@@ -130,64 +220,6 @@ func analyzeResponsesBody(raw json.RawMessage) Analysis {
 	}
 	if errorObject := asMap(obj["error"]); errorObject != nil && str(errorObject["message"]) != "" {
 		analysis.FinishReason = "failed"
-	}
-	return analysis
-}
-
-func analyzeResponsesEvents(events []capture.Event) Analysis {
-	var analysis Analysis
-	var text strings.Builder
-	var fallback strings.Builder
-	sawDelta := false
-
-	for _, event := range events {
-		data, ok := event.Data.(map[string]any)
-		if !ok {
-			continue
-		}
-		switch event.Name {
-		case "response.created", "response.in_progress", "response.completed",
-			"response.incomplete", "response.failed":
-			response := asMap(data["response"])
-			if response == nil {
-				response = data
-			}
-			if model := str(response["model"]); model != "" {
-				analysis.Model = model
-			}
-			if usage := responsesUsage(response["usage"]); usage != nil {
-				analysis.Usage = usage
-			}
-			if status := responseStatus(response); status != "" {
-				analysis.FinishReason = status
-			}
-			if errorObject := asMap(response["error"]); errorObject != nil && str(errorObject["message"]) != "" {
-				analysis.FinishReason = "failed"
-			}
-		case "response.output_text.delta":
-			if delta := str(data["delta"]); delta != "" {
-				text.WriteString(delta)
-				sawDelta = true
-			}
-		case "response.refusal.delta":
-			if delta := str(data["delta"]); delta != "" {
-				text.WriteString(delta)
-				sawDelta = true
-			}
-		case "response.output_text.done":
-			if !sawDelta {
-				text.WriteString(str(data["text"]))
-			}
-		case "response.output_item.done":
-			if !sawDelta {
-				appendResponseItem(&fallback, data["item"])
-			}
-		}
-	}
-	if text.Len() > 0 {
-		analysis.OutputText = text.String()
-	} else {
-		analysis.OutputText = fallback.String()
 	}
 	return analysis
 }
@@ -201,7 +233,7 @@ func responseStatus(obj map[string]any) string {
 	return str(obj["status"])
 }
 
-func appendContent(text *strings.Builder, content any) {
+func appendContent(text *textAccumulator, content any) {
 	switch value := content.(type) {
 	case string:
 		text.WriteString(value)
@@ -218,7 +250,7 @@ func appendContent(text *strings.Builder, content any) {
 	}
 }
 
-func appendResponseItem(text *strings.Builder, rawItem any) {
+func appendResponseItem(text *textAccumulator, rawItem any) {
 	item := asMap(rawItem)
 	if item == nil || str(item["type"]) != "message" {
 		return
@@ -340,6 +372,28 @@ func integer(value any) int64 {
 		return int64(number)
 	}
 	return 0
+}
+
+// textAccumulator bounds assembled output so a very long stream cannot grow
+// the summary without bound. It keeps a few bytes past the limit so the
+// truncation marker can be added once, at the end.
+type textAccumulator struct {
+	builder strings.Builder
+}
+
+func (t *textAccumulator) WriteString(text string) {
+	remaining := outputTextLimit + 4 - t.builder.Len()
+	if remaining <= 0 {
+		return
+	}
+	if len(text) > remaining {
+		text = text[:remaining]
+	}
+	t.builder.WriteString(text)
+}
+
+func (t *textAccumulator) String() string {
+	return truncateText(t.builder.String())
 }
 
 func truncateText(text string) string {

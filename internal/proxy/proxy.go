@@ -198,27 +198,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(response.StatusCode)
 
 	timed := &firstByteReader{reader: response.Body, start: start}
-	relay := p.relay(w, timed, isSSE, exchangeID, r.Context())
+	relay := p.relay(w, timed, isSSE, exchangeID, api, r.Context())
 
 	var responseBody capture.Body
-	capturedEvents := relay.events
+	analysis := relay.analysis
 	if !isSSE {
 		if looksLikeSSE(relay.captured) {
 			isSSE = true
-			var eventsTruncated bool
-			capturedEvents, eventsTruncated = parseEvents(relay.captured)
-			for _, event := range capturedEvents {
-				p.store.AppendEvent(exchangeID, event)
-			}
-			if eventsTruncated {
-				p.store.MarkEventsTruncated(exchangeID)
-			}
+			analysis = p.captureEvents(api, exchangeID, relay.captured)
 		} else {
 			responseBody = capture.FromBytes(relay.captured)
+			analysis = openai.Analyze(api, responseBody, nil)
 		}
 	}
-
-	analysis := openai.Analyze(api, responseBody, capturedEvents)
 	if analysis.Model == "" {
 		analysis.Model = model
 	}
@@ -270,28 +262,82 @@ func (p *Proxy) finishError(id string, status int, message string) {
 type relayResult struct {
 	captured  []byte
 	truncated bool
-	events    []capture.Event
+	analysis  openai.Analysis
 	writeErr  error
 	readErr   error
 }
 
+// streamCapture observes every parsed event, summarizes the whole stream, and
+// retains events within the capture budget. The analyzer still sees events
+// after the store fills, so final usage and finish reason survive the caps.
+type streamCapture struct {
+	store     *capture.Store
+	id        string
+	analyzer  *openai.StreamAnalyzer
+	maxEvents int
+	maxBytes  int
+	retained  int
+	bytes     int
+	omitted   int
+	reported  int
+}
+
+func newStreamCapture(api string, store *capture.Store, id string) *streamCapture {
+	return &streamCapture{
+		store:     store,
+		id:        id,
+		analyzer:  openai.NewStreamAnalyzer(api),
+		maxEvents: capture.MaxEvents,
+		maxBytes:  capture.MaxRetainedEventBytes,
+	}
+}
+
+func (c *streamCapture) observe(event sse.Event) {
+	converted := convertEvent(event)
+	c.analyzer.Observe(converted)
+
+	size := len(event.Name) + len(event.Data)
+	if c.retained >= c.maxEvents || c.bytes+size > c.maxBytes {
+		c.omitted++
+		return
+	}
+	if c.store.AppendEvent(c.id, converted) {
+		c.retained++
+		c.bytes += size
+	}
+}
+
+func (c *streamCapture) addOmitted(n int) {
+	if n > 0 {
+		c.omitted += n
+	}
+}
+
+func (c *streamCapture) flushOmitted() {
+	if c.omitted <= c.reported {
+		return
+	}
+	c.store.OmitEvents(c.id, c.omitted-c.reported)
+	c.reported = c.omitted
+}
+
+func (c *streamCapture) analysis() openai.Analysis {
+	return c.analyzer.Analysis()
+}
+
 // relay copies provider bytes to the client, flushing each chunk for SSE, and
 // keeps a bounded copy for inspection. It must never buffer a stream.
-func (p *Proxy) relay(w http.ResponseWriter, reader io.Reader, isSSE bool, id string, ctx context.Context) relayResult {
+func (p *Proxy) relay(w http.ResponseWriter, reader io.Reader, isSSE bool, id, api string, ctx context.Context) relayResult {
 	flusher, canFlush := w.(http.Flusher)
 	buffer := make([]byte, 32*1024)
 	var captured bytes.Buffer
-	var parser sse.Parser
-	var result relayResult
-
-	emit := func(event sse.Event) {
-		if len(result.events) >= capture.MaxEvents {
-			return
-		}
-		converted := convertEvent(event)
-		result.events = append(result.events, converted)
-		p.store.AppendEvent(id, converted)
+	var parser *sse.Parser
+	var stream *streamCapture
+	if isSSE {
+		parser = sse.New(capture.MaxEventBytes)
+		stream = newStreamCapture(api, p.store, id)
 	}
+	var result relayResult
 
 	for {
 		n, err := reader.Read(buffer)
@@ -310,7 +356,8 @@ func (p *Proxy) relay(w http.ResponseWriter, reader io.Reader, isSSE bool, id st
 				}
 			}
 			if isSSE {
-				parser.Feed(buffer[:n], emit)
+				stream.addOmitted(parser.Feed(buffer[:n], stream.observe))
+				stream.flushOmitted()
 			}
 			if _, writeErr := w.Write(buffer[:n]); writeErr != nil {
 				result.writeErr = writeErr
@@ -331,10 +378,24 @@ func (p *Proxy) relay(w http.ResponseWriter, reader io.Reader, isSSE bool, id st
 		}
 	}
 	if isSSE {
-		parser.Flush(emit)
+		parser.Flush(stream.observe)
+		stream.flushOmitted()
+		result.analysis = stream.analysis()
 	}
 	result.captured = captured.Bytes()
 	return result
+}
+
+// captureEvents parses a body that was labeled JSON but looks like SSE. It
+// replays the captured bytes through the same bounded parser, event budget,
+// and incremental analyzer as a labeled stream.
+func (p *Proxy) captureEvents(api, id string, raw []byte) openai.Analysis {
+	stream := newStreamCapture(api, p.store, id)
+	parser := sse.New(capture.MaxEventBytes)
+	stream.addOmitted(parser.Feed(raw, stream.observe))
+	parser.Flush(stream.observe)
+	stream.flushOmitted()
+	return stream.analysis()
 }
 
 func readRequestBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
@@ -377,22 +438,6 @@ func convertEvent(event sse.Event) capture.Event {
 		data = event.Data
 	}
 	return capture.Event{Name: event.Name, Data: data}
-}
-
-func parseEvents(raw []byte) ([]capture.Event, bool) {
-	var parser sse.Parser
-	var events []capture.Event
-	truncated := false
-	emit := func(event sse.Event) {
-		if len(events) < capture.MaxEvents {
-			events = append(events, convertEvent(event))
-			return
-		}
-		truncated = true
-	}
-	parser.Feed(raw, emit)
-	parser.Flush(emit)
-	return events, truncated
 }
 
 func redactQuery(raw string) string {

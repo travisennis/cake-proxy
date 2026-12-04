@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/travisennis/cake-proxy/internal/capture"
+	"github.com/travisennis/cake-proxy/internal/sse"
 )
 
 func setup(t *testing.T, upstream http.Handler, mutate func(*Options)) (*capture.Store, *httptest.Server) {
@@ -288,6 +289,35 @@ func TestRequestTooLarge(t *testing.T) {
 	}
 }
 
+func TestStreamCaptureBoundsRetainedBytesAndKeepsSummary(t *testing.T) {
+	store, err := capture.New("", 10, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := store.Begin(capture.Meta{})
+	stream := newStreamCapture("chat_completions", store, id)
+
+	first := sse.Event{Data: `{"choices":[{"delta":{"content":"A"}}]}`}
+	stream.maxEvents = 10
+	stream.maxBytes = len(first.Data)
+	stream.observe(first)
+	stream.observe(sse.Event{Data: `{"choices":[{"delta":{"content":"B"}}]}`})
+	stream.observe(sse.Event{Data: `{"model":"m","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`})
+	stream.flushOmitted()
+
+	record, _ := store.Get(id)
+	if len(record.Events) != 1 {
+		t.Fatalf("events = %d, want 1", len(record.Events))
+	}
+	if record.EventsOmitted != 2 || !record.EventsTruncated {
+		t.Fatalf("omitted = %d, truncated = %v", record.EventsOmitted, record.EventsTruncated)
+	}
+	analysis := stream.analysis()
+	if analysis.FinishReason != "stop" || analysis.Usage == nil || analysis.Usage.InputTokens != 5 {
+		t.Fatalf("analysis = %#v", analysis)
+	}
+}
+
 func TestMislabeledSSEBodyIsParsed(t *testing.T) {
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -313,6 +343,50 @@ func TestMislabeledSSEBodyIsParsed(t *testing.T) {
 	}
 	if record.OutputText != "Hi" {
 		t.Fatalf("output = %q", record.OutputText)
+	}
+}
+
+func TestMislabeledSSEOversizedFrameIsOmitted(t *testing.T) {
+	first := "data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n\n"
+	overSized := "data: {\"choices\":[{\"delta\":{\"content\":\"" +
+		strings.Repeat("x", capture.MaxEventBytes+4096) + "\"}}]}\n\n"
+	terminal := streamFixtures[0].terminal
+	stream := first + overSized + terminal
+
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, stream)
+	})
+	store, server := setup(t, upstream, func(options *Options) {
+		options.MaxBodyBytes = 4 << 20
+	})
+
+	response, err := (&http.Client{Timeout: 30 * time.Second}).Post(
+		server.URL+"/v1/chat/completions",
+		"application/json",
+		strings.NewReader(`{"model":"m"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != stream {
+		t.Fatalf("downstream bytes changed: got %d bytes, want %d", len(body), len(stream))
+	}
+
+	record := waitForRecord(t, store, response.Header.Get("X-Cake-Proxy-Exchange"))
+	if !record.Stream || len(record.Events) != 2 {
+		t.Fatalf("stream = %v, events = %d", record.Stream, len(record.Events))
+	}
+	if record.EventsOmitted != 1 || !record.EventsTruncated {
+		t.Fatalf("omitted = %d, truncated = %v", record.EventsOmitted, record.EventsTruncated)
+	}
+	if record.Usage == nil || record.Usage.InputTokens != 10 || record.FinishReason != "stop" {
+		t.Fatalf("usage = %#v, finish = %q", record.Usage, record.FinishReason)
 	}
 }
 
@@ -741,5 +815,196 @@ func TestUnknownPathIsRejected(t *testing.T) {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusNotFound {
 		t.Fatalf("status = %d", response.StatusCode)
+	}
+}
+
+type streamFixture struct {
+	name          string
+	path          string
+	filler        string
+	terminal      string
+	trailer       string
+	trailerEvents int
+	finish        string
+}
+
+var streamFixtures = []streamFixture{
+	{
+		name:          "chat_completions",
+		path:          "/v1/chat/completions",
+		filler:        "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n",
+		terminal:      "data: {\"model\":\"m\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n",
+		trailer:       "data: [DONE]\n\n",
+		trailerEvents: 1,
+		finish:        "stop",
+	},
+	{
+		name:     "responses",
+		path:     "/v1/responses",
+		filler:   "event: response.output_text.delta\ndata: {\"delta\":\"x\"}\n\n",
+		terminal: "event: response.completed\ndata: {\"response\":{\"model\":\"m\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n",
+		finish:   "completed",
+	},
+}
+
+func runStream(t *testing.T, path, stream string) capture.Exchange {
+	t.Helper()
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, stream)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	})
+	store, server := setup(t, upstream, func(options *Options) {
+		options.MaxBodyBytes = 8 << 20
+	})
+	response, err := (&http.Client{Timeout: 30 * time.Second}).Post(
+		server.URL+path,
+		"application/json",
+		strings.NewReader(`{"model":"m","stream":true}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != stream {
+		t.Fatalf("downstream bytes changed: got %d bytes, want %d", len(body), len(stream))
+	}
+	return waitForRecord(t, store, response.Header.Get("X-Cake-Proxy-Exchange"))
+}
+
+func assertStreamTerminal(t *testing.T, record capture.Exchange, fixture streamFixture) {
+	t.Helper()
+	if !record.Stream || record.State != capture.StateComplete {
+		t.Fatalf("record state = %q, stream = %v", record.State, record.Stream)
+	}
+	if record.Usage == nil || record.Usage.InputTokens != 10 || record.Usage.OutputTokens != 2 {
+		t.Fatalf("usage = %#v", record.Usage)
+	}
+	if record.FinishReason != fixture.finish {
+		t.Fatalf("finish = %q, want %q", record.FinishReason, fixture.finish)
+	}
+}
+
+func TestStreamEventCapBoundary(t *testing.T) {
+	for _, fixture := range streamFixtures {
+		t.Run(fixture.name+"/exact_cap", func(t *testing.T) {
+			stream := strings.Repeat(fixture.filler, capture.MaxEvents-1) + fixture.terminal
+			record := runStream(t, fixture.path, stream)
+			if len(record.Events) != capture.MaxEvents {
+				t.Fatalf("events = %d, want %d", len(record.Events), capture.MaxEvents)
+			}
+			if record.EventsOmitted != 0 || record.EventsTruncated {
+				t.Fatalf("omitted = %d, truncated = %v at the exact cap", record.EventsOmitted, record.EventsTruncated)
+			}
+			assertStreamTerminal(t, record, fixture)
+		})
+
+		t.Run(fixture.name+"/over_cap", func(t *testing.T) {
+			stream := strings.Repeat(fixture.filler, capture.MaxEvents) + fixture.terminal + fixture.trailer
+			record := runStream(t, fixture.path, stream)
+			wantOmitted := 1 + fixture.trailerEvents
+			if len(record.Events) != capture.MaxEvents {
+				t.Fatalf("events = %d, want %d", len(record.Events), capture.MaxEvents)
+			}
+			if record.EventsOmitted != wantOmitted || !record.EventsTruncated {
+				t.Fatalf("omitted = %d, truncated = %v, want omitted %d", record.EventsOmitted, record.EventsTruncated, wantOmitted)
+			}
+			assertStreamTerminal(t, record, fixture)
+		})
+	}
+}
+
+func TestOversizedStreamEventIsOmittedAndTerminalUsageSurvives(t *testing.T) {
+	first := "data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n\n"
+	overSized := "data: {\"choices\":[{\"delta\":{\"content\":\"" +
+		strings.Repeat("x", capture.MaxEventBytes+4096) + "\"}}]}\n\n"
+	terminal := streamFixtures[0].terminal
+	stream := first + overSized + terminal
+
+	release := make(chan struct{})
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = io.WriteString(w, first)
+		flusher.Flush()
+		<-release
+		for len(overSized) > 0 {
+			n := 16 << 10
+			if n > len(overSized) {
+				n = len(overSized)
+			}
+			_, _ = io.WriteString(w, overSized[:n])
+			flusher.Flush()
+			overSized = overSized[n:]
+			time.Sleep(time.Millisecond)
+		}
+		_, _ = io.WriteString(w, terminal)
+		flusher.Flush()
+	})
+	store, server := setup(t, upstream, func(options *Options) {
+		options.MaxBodyBytes = 64 << 10
+	})
+
+	request, err := http.NewRequest(
+		http.MethodPost,
+		server.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"m","stream":true}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+
+	reader := bufio.NewReader(response.Body)
+	firstLine, err := reader.ReadString('\n')
+	if err != nil {
+		close(release)
+		t.Fatalf("read first event: %v", err)
+	}
+	if !strings.Contains(firstLine, `"A"`) {
+		close(release)
+		t.Fatalf("first line = %q", firstLine)
+	}
+	close(release)
+
+	rest, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstLine+string(rest) != stream {
+		t.Fatalf("downstream bytes changed: got %d bytes, want %d", len(firstLine)+len(rest), len(stream))
+	}
+
+	record := waitForRecord(t, store, response.Header.Get("X-Cake-Proxy-Exchange"))
+	if len(record.Events) != 2 {
+		t.Fatalf("events = %d: %#v", len(record.Events), record.Events)
+	}
+	if record.EventsOmitted != 1 || !record.EventsTruncated {
+		t.Fatalf("omitted = %d, truncated = %v", record.EventsOmitted, record.EventsTruncated)
+	}
+	if !record.BodyTruncated {
+		t.Fatal("raw body capture was not marked truncated")
+	}
+	if record.OutputText != "A" {
+		t.Fatalf("output = %q", record.OutputText)
+	}
+	if record.Usage == nil || record.Usage.InputTokens != 10 {
+		t.Fatalf("usage = %#v", record.Usage)
+	}
+	if record.FinishReason != "stop" {
+		t.Fatalf("finish = %q", record.FinishReason)
 	}
 }

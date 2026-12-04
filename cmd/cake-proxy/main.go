@@ -316,7 +316,8 @@ Usage:
 
 The proxy forwards /v1/chat/completions and /v1/responses to the upstream base
 URL, streaming server-sent events unchanged, and records every exchange for the
-HTML inspector. Point cake at http://127.0.0.1:8787/v1.
+HTML inspector. Retained stream events are bounded; the final usage and finish
+reason are still summarized. Point cake at http://127.0.0.1:8787/v1.
 
 Flags:
   -listen <host:port>          listen address (default %s, $CAKE_PROXY_LISTEN)

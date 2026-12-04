@@ -171,6 +171,8 @@ function recordSignature(record) {
     record.status,
     record.duration_ms,
     record.events ? record.events.length : 0,
+    record.events_omitted || 0,
+    record.events_truncated ? 1 : 0,
     (record.output_text || '').length,
     record.response_body ? 1 : 0,
     record.error || '',
@@ -262,6 +264,9 @@ function summaryMeta(summary) {
   }
   if (summary.duration_ms) parts.push(formatDuration(summary.duration_ms));
   if (summary.finish_reason) parts.push(summary.finish_reason);
+  if (summary.events_omitted) {
+    parts.push(formatCount(summary.events_omitted) + ' events omitted');
+  }
   if (!parts.length) {
     parts.push(summary.state === 'in_flight' ? 'waiting for provider' : summary.path);
   }
@@ -369,8 +374,12 @@ function detailHead(record) {
   if (record.events && record.events.length) {
     chips.push(chip('events', String(record.events.length)));
   }
+  if (record.events_omitted) {
+    chips.push(chip('events omitted', formatCount(record.events_omitted), 'bad'));
+  } else if (record.events_truncated) {
+    chips.push(chip('events', 'truncated', 'bad'));
+  }
   if (record.body_truncated) chips.push(chip('capture', 'truncated', 'bad'));
-  if (record.events_truncated) chips.push(chip('events', 'truncated', 'bad'));
 
   const nodes = [
     el(
@@ -744,7 +753,17 @@ function responsesStreamNodes(events) {
 
 function eventsTab(record, openEvents) {
   const events = record.events || [];
+  const omitted = record.events_omitted || 0;
   if (!events.length) {
+    if (omitted) {
+      return [
+        el(
+          'div',
+          { class: 'banner' },
+          `No events were retained; ${formatCount(omitted)} omitted by the capture cap.`,
+        ),
+      ];
+    }
     return [
       el(
         'div',
@@ -753,6 +772,16 @@ function eventsTab(record, openEvents) {
           ? 'Waiting for the first event…'
           : 'No streamed events. This response was not a server-sent stream.',
       ),
+    ];
+  }
+  if (omitted) {
+    return [
+      el(
+        'div',
+        { class: 'banner' },
+        `Retained the first ${formatCount(events.length)} events; ${formatCount(omitted)} omitted by the capture cap.`,
+      ),
+      ...eventRows(events, openEvents),
     ];
   }
   if (record.events_truncated) {

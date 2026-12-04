@@ -83,6 +83,41 @@ func TestStoreBoundsEvents(t *testing.T) {
 	if len(record.Events) != MaxEvents || !record.EventsTruncated {
 		t.Fatalf("events = %d, truncated = %v", len(record.Events), record.EventsTruncated)
 	}
+	if record.EventsOmitted != 5 {
+		t.Fatalf("omitted = %d, want 5", record.EventsOmitted)
+	}
+}
+
+func TestStoreOmitEvents(t *testing.T) {
+	store := testStore(t, "", 10)
+	id := beginTestExchange(store, "m")
+
+	store.OmitEvents(id, 3)
+	store.OmitEvents(id, 0)
+	store.OmitEvents("missing", 1)
+
+	record, _ := store.Get(id)
+	if record.EventsOmitted != 3 || !record.EventsTruncated {
+		t.Fatalf("omitted = %d, truncated = %v", record.EventsOmitted, record.EventsTruncated)
+	}
+	summary := store.List()[0]
+	if summary.EventsOmitted != 3 || !summary.EventsTruncated {
+		t.Fatalf("summary omitted = %d, truncated = %v", summary.EventsOmitted, summary.EventsTruncated)
+	}
+}
+
+func TestStorePersistsOmittedEvents(t *testing.T) {
+	dir := t.TempDir()
+	store := testStore(t, dir, 10)
+	id := beginTestExchange(store, "m")
+	store.OmitEvents(id, 2)
+	finishTestExchange(store, id, "hello")
+
+	reloaded := testStore(t, dir, 10)
+	record, ok := reloaded.Get(id)
+	if !ok || record.EventsOmitted != 2 || !record.EventsTruncated {
+		t.Fatalf("reloaded = %#v, %v", record, ok)
+	}
 }
 
 func TestStorePersistsAndReloads(t *testing.T) {

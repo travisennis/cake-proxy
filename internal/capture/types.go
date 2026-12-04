@@ -13,6 +13,15 @@ import (
 // one event per output token, so a runaway stream must be bounded.
 const MaxEvents = 20000
 
+// MaxEventBytes bounds one streamed event payload retained for inspection. A
+// frame larger than this is omitted through its next event boundary while the
+// original bytes still reach the client.
+const MaxEventBytes = 1 << 20
+
+// MaxRetainedEventBytes bounds the payload bytes retained across all events of
+// one exchange. Events beyond it are counted as omitted but still summarized.
+const MaxRetainedEventBytes = 32 << 20
+
 // Usage is the provider-reported token usage, normalized across the Chat
 // Completions and Responses APIs.
 type Usage struct {
@@ -72,6 +81,7 @@ type Exchange struct {
 	ResponseBody    Body                `json:"response_body,omitzero"`
 	Events          []Event             `json:"events,omitempty"`
 	EventsTruncated bool                `json:"events_truncated,omitempty"`
+	EventsOmitted   int                 `json:"events_omitted,omitempty"`
 	BodyTruncated   bool                `json:"body_truncated,omitempty"`
 
 	Model        string `json:"model,omitempty"`
@@ -86,20 +96,22 @@ type Exchange struct {
 
 // Summary is the list-view projection of an exchange.
 type Summary struct {
-	ID           string    `json:"id"`
-	StartedAt    time.Time `json:"started_at"`
-	State        string    `json:"state"`
-	Method       string    `json:"method"`
-	Path         string    `json:"path"`
-	API          string    `json:"api"`
-	Model        string    `json:"model,omitempty"`
-	Status       int       `json:"status,omitempty"`
-	Stream       bool      `json:"stream"`
-	DurationMS   int64     `json:"duration_ms,omitempty"`
-	TTFBMS       int64     `json:"ttfb_ms,omitempty"`
-	Usage        *Usage    `json:"usage,omitempty"`
-	FinishReason string    `json:"finish_reason,omitempty"`
-	OutputChars  int       `json:"output_chars,omitempty"`
+	ID              string    `json:"id"`
+	StartedAt       time.Time `json:"started_at"`
+	State           string    `json:"state"`
+	Method          string    `json:"method"`
+	Path            string    `json:"path"`
+	API             string    `json:"api"`
+	Model           string    `json:"model,omitempty"`
+	Status          int       `json:"status,omitempty"`
+	Stream          bool      `json:"stream"`
+	DurationMS      int64     `json:"duration_ms,omitempty"`
+	TTFBMS          int64     `json:"ttfb_ms,omitempty"`
+	Usage           *Usage    `json:"usage,omitempty"`
+	FinishReason    string    `json:"finish_reason,omitempty"`
+	OutputChars     int       `json:"output_chars,omitempty"`
+	EventsTruncated bool      `json:"events_truncated,omitempty"`
+	EventsOmitted   int       `json:"events_omitted,omitempty"`
 }
 
 // Meta is the information known before the upstream request is sent.

@@ -61,6 +61,9 @@ func TestIndexAndAssets(t *testing.T) {
 	if !strings.Contains(body, "function poll") {
 		t.Fatalf("asset body does not look like the app: %s", body[:min(len(body), 200)])
 	}
+	if !strings.Contains(body, "events_omitted") {
+		t.Fatal("inspector does not render omitted stream events")
+	}
 }
 
 func TestConfig(t *testing.T) {
@@ -87,6 +90,7 @@ func TestExchangeListAndDetail(t *testing.T) {
 		Model:  "m",
 	})
 	store.AppendEvent(id, capture.Event{Data: map[string]any{"delta": "hi"}})
+	store.OmitEvents(id, 2)
 	store.Finish(id, capture.Finish{
 		State:      capture.StateComplete,
 		Status:     http.StatusOK,
@@ -108,6 +112,9 @@ func TestExchangeListAndDetail(t *testing.T) {
 	if list.Count != 1 || list.Exchanges[0].ID != id || list.Exchanges[0].Usage.TotalTokens != 2 {
 		t.Fatalf("list = %#v", list)
 	}
+	if list.Exchanges[0].EventsOmitted != 2 || !list.Exchanges[0].EventsTruncated {
+		t.Fatalf("list omissions = %#v", list.Exchanges[0])
+	}
 
 	response, body = get(t, server.URL+"/api/exchanges/"+id)
 	if response.StatusCode != http.StatusOK {
@@ -119,6 +126,9 @@ func TestExchangeListAndDetail(t *testing.T) {
 	}
 	if exchange.ID != id || exchange.OutputText != "hi" || len(exchange.Events) != 1 {
 		t.Fatalf("exchange = %#v", exchange)
+	}
+	if exchange.EventsOmitted != 2 || !exchange.EventsTruncated {
+		t.Fatalf("exchange omissions = %#v", exchange)
 	}
 }
 
