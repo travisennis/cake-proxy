@@ -197,10 +197,22 @@ top-level fields:
 
 `GET /api/exchanges` returns list summaries newest first.
 `GET /api/exchanges/{id}` returns the full record.
+`GET /api/exchanges/{id}/events?cursor=<n>` returns the live projection.
 `GET /api/exchanges/{id}/comparison` returns the related-turn comparison;
 `?baseline=<id>` selects an eligible earlier exchange explicitly.
 `DELETE /api/exchanges` clears memory and disk. `GET /api/config` describes the
 running instance.
+
+The live projection carries `cursor`, the retained event count after this read;
+`events`, only the retained events at or after the requested cursor; and the
+mutable summary fields (`state`, `status`, `stream`, timings, usage, finish
+reason, terminal signal, event omission counts). It also carries response
+headers and body, output text, error, and completion time when those arrive, so
+a terminal read is sufficient even after retention fills. Request headers and
+the request body are omitted because the inspector already fetched them once.
+Retained events are append-only, so the same cursor is safe to repeat. A cursor
+past the retained end is clamped and returns no events. A negative, malformed,
+or repeated `cursor` query is a 400.
 
 ## Storage and retention
 
@@ -221,14 +233,18 @@ caps.
 ## UI
 
 The UI is embedded in the binary (`internal/web/static`) and needs no build
-step or network access. It polls `/api/exchanges` every 1.2 seconds, refreshes
-the selected record while it is in flight, and renders request messages, tool
-calls, responses, raw JSON, stream events, and headers. The comparison tab
-shows the selected baseline, a baseline picker, separate current and baseline
-cache usage, and the first difference in each changed prompt section. A
-baseline link opens that earlier exchange. All provider content is rendered
-with `textContent`, never as HTML, under a same-origin CSP. Tab selection,
-scroll position, and open event rows are preserved across refreshes.
+step or network access. It polls `/api/exchanges` every 1.2 seconds. Selecting
+an exchange fetches its full record once, then an in-flight selection polls
+`/api/exchanges/{id}/events` with the retained-event cursor and merges only the
+new events and mutable fields. A terminal live read carries the final response,
+so the inspector does not fetch the full record again; completed selections stay
+on the full record. Changing selections resets the cursor and ignores stale
+responses. The comparison tab shows the selected baseline, a baseline picker,
+separate current and baseline cache usage, and the first difference in each
+changed prompt section. A baseline link opens that earlier exchange. All
+provider content is rendered with `textContent`, never as HTML, under a
+same-origin CSP. Tab selection, scroll position, and open event rows are
+preserved across refreshes.
 
 A loopback listener rejects `Host` headers that do not name a loopback host.
 That blocks a DNS-rebinding page from reading stored prompts through the
@@ -257,8 +273,9 @@ authentication, so it is only appropriate on a trusted network.
   filtering, changed instructions, reordered tools, append-only turns,
   incomplete request evidence, and cache drops with unknown or possible causes.
 - `internal/capture`: lifecycle, persistence, interrupted records, retention,
-  redaction, omitted-event counts, live response/timing fields, and cache
-  presence through a reload including legacy records.
+  redaction, omitted-event counts, live response/timing fields, cursor-clamped
+  projections, completion at the event cap, and cache presence through a reload
+  including legacy records.
 - `internal/proxy`: path mapping, header and credential handling, verbatim
   relay, incremental SSE delivery (the test blocks the upstream until the
   client has read the first event), early recognition of a mislabeled stream
@@ -272,7 +289,8 @@ authentication, so it is only appropriate on a trusted network.
   frame followed by a terminal event, private-CA trust, default rejection of
   a self-signed upstream, hostname mismatch, unrelated-root rejection, and
   invalid CA-file startup errors.
-- `internal/web`: index/assets, config, list/detail, comparison selection and
-  cache evidence, clear, 404.
+- `internal/web`: index/assets, config, list/detail, incremental live events
+  (initial, suffix, repeated, past-end, invalid, missing, and completion after
+  omission), comparison selection and cache evidence, clear, 404.
 - `cmd/cake-proxy`: listen validation, public base formatting, usage text, and
   flag wiring.

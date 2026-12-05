@@ -131,6 +131,23 @@ type Summary struct {
 	EventsOmitted    int       `json:"events_omitted,omitempty"`
 }
 
+// Live is the incremental projection of an exchange. Cursor is the number of
+// retained events already delivered; Events contains only events after the
+// requested cursor. Summary carries the list-view fields that can change while
+// the exchange progresses. The remaining fields arrive after the initial
+// detail fetch, including the final response body and usage.
+type Live struct {
+	Summary
+	Cursor          int                 `json:"cursor"`
+	Events          []Event             `json:"events"`
+	OutputText      string              `json:"output_text,omitempty"`
+	Error           string              `json:"error,omitempty"`
+	CompletedAt     time.Time           `json:"completed_at,omitzero"`
+	ResponseHeaders map[string][]string `json:"response_headers,omitempty"`
+	ResponseBody    Body                `json:"response_body,omitzero"`
+	BodyTruncated   bool                `json:"body_truncated,omitempty"`
+}
+
 // Meta is the information known before the upstream request is sent.
 type Meta struct {
 	Method         string

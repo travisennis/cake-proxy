@@ -10,7 +10,8 @@ const state = {
   comparisonError: '',
   baselineChoice: '',
   detailSig: '',
-  summarySig: '',
+  liveCursor: 0,
+  selectionToken: 0,
   config: null,
   paused: false,
   polling: false,
@@ -92,15 +93,7 @@ async function boot() {
   window.addEventListener('popstate', () => {
     const next = idFromHash();
     if (next && next !== state.selectedId) select(next, false);
-    if (!next) {
-      state.selectedId = null;
-      state.exchange = null;
-      state.comparison = null;
-      state.comparisonError = '';
-      state.baselineChoice = '';
-      renderList();
-      renderEmpty($('detail'));
-    }
+    if (!next) clearSelection();
   });
 
   document.addEventListener('keydown', (event) => {
@@ -116,6 +109,7 @@ async function boot() {
   });
 
   renderEmpty($('detail'));
+  if (state.selectedId) refreshDetail();
   poll();
 }
 
@@ -129,17 +123,18 @@ async function poll() {
     setConnection('live', true);
     state.summaries = data.exchanges || [];
     renderList();
-    if (!state.selectedId) renderEmpty($('detail'));
+    if (!state.selectedId) {
+      renderEmpty($('detail'));
+      return;
+    }
 
-    if (state.selectedId) {
-      const summary = state.summaries.find((item) => item.id === state.selectedId);
-      const sig = summary
-        ? `${summary.state}|${summary.status}|${summary.duration_ms}|${summary.output_chars}|${usageSignature(summary.usage)}`
-        : 'missing';
-      if (!summary || summary.state === 'in_flight' || sig !== state.summarySig) {
-        state.summarySig = sig;
-        await refreshDetail();
-      }
+    const summary = state.summaries.find((item) => item.id === state.selectedId);
+    if (!summary) {
+      clearSelection('Exchange is no longer retained.');
+      return;
+    }
+    if (state.exchange && state.exchange.state === 'in_flight') {
+      await refreshLive();
     }
   } catch {
     setConnection('disconnected', false);
@@ -151,24 +146,18 @@ async function poll() {
 
 async function refreshDetail() {
   const id = state.selectedId;
+  const token = state.selectionToken;
   if (!id) return;
   const baseline = state.baselineChoice;
   let record;
   try {
     record = await fetchJSON('/api/exchanges/' + encodeURIComponent(id));
   } catch (error) {
-    if (state.selectedId !== id) return;
-    state.selectedId = null;
-    state.exchange = null;
-    state.comparison = null;
-    state.comparisonError = '';
-    state.baselineChoice = '';
-    history.replaceState(null, '', location.pathname);
-    renderList();
-    renderEmpty($('detail'), String(error.message || error));
+    if (state.selectedId !== id || state.selectionToken !== token) return;
+    clearSelection(String(error.message || error));
     return;
   }
-  if (state.selectedId !== id || state.baselineChoice !== baseline) return;
+  if (state.selectedId !== id || state.selectionToken !== token || state.baselineChoice !== baseline) return;
 
   let comparison = null;
   let comparisonError = '';
@@ -177,9 +166,10 @@ async function refreshDetail() {
   } catch (error) {
     comparisonError = String(error.message || error);
   }
-  if (state.selectedId !== id || state.baselineChoice !== baseline) return;
+  if (state.selectedId !== id || state.selectionToken !== token || state.baselineChoice !== baseline) return;
 
   state.exchange = record;
+  state.liveCursor = record.events ? record.events.length : 0;
   state.comparison = comparison;
   state.comparisonError = comparisonError;
   const sig = [
@@ -190,6 +180,109 @@ async function refreshDetail() {
   if (sig === state.detailSig) return;
   state.detailSig = sig;
   renderDetail();
+}
+
+async function refreshLive() {
+  const id = state.selectedId;
+  const token = state.selectionToken;
+  const cursor = state.liveCursor;
+  if (!id || !state.exchange) return;
+
+  let live;
+  try {
+    live = await fetchJSON(
+      '/api/exchanges/' + encodeURIComponent(id) + '/events?cursor=' + cursor,
+    );
+  } catch {
+    if (state.selectedId !== id || state.selectionToken !== token) return;
+    setConnection('disconnected', false);
+    return;
+  }
+  if (state.selectedId !== id || state.selectionToken !== token || state.liveCursor !== cursor) return;
+  if (!live || live.id !== id) return;
+
+  const events = Array.isArray(live.events) ? live.events : [];
+  const nextCursor = Number.isInteger(live.cursor) ? live.cursor : cursor + events.length;
+  if (nextCursor < cursor) return;
+
+  const record = mergeLive(state.exchange, live, events);
+  state.exchange = record;
+  state.liveCursor = nextCursor;
+  const summaryIndex = state.summaries.findIndex((item) => item.id === id);
+  if (summaryIndex >= 0) {
+    state.summaries[summaryIndex] = mergeLiveSummary(state.summaries[summaryIndex], live);
+  }
+
+  if (record.state !== 'in_flight') {
+    await refreshComparison();
+    if (state.selectedId !== id || state.selectionToken !== token) return;
+  }
+
+  const sig = [
+    recordSignature(record),
+    comparisonSignature(state.comparison),
+    state.comparisonError,
+  ].join('|');
+  if (sig !== state.detailSig) {
+    state.detailSig = sig;
+    renderDetail();
+  }
+  renderList();
+}
+
+async function refreshComparison() {
+  const id = state.selectedId;
+  const token = state.selectionToken;
+  if (!id) return false;
+  const baseline = state.baselineChoice;
+  let comparison = null;
+  let comparisonError = '';
+  try {
+    comparison = await fetchJSON(comparisonURL(id, baseline));
+  } catch (error) {
+    comparisonError = String(error.message || error);
+  }
+  if (state.selectedId !== id || state.selectionToken !== token || state.baselineChoice !== baseline) {
+    return false;
+  }
+  const before = comparisonSignature(state.comparison) + '|' + state.comparisonError;
+  state.comparison = comparison;
+  state.comparisonError = comparisonError;
+  return comparisonSignature(comparison) + '|' + comparisonError !== before;
+}
+
+function mergeLive(record, live, events) {
+  const next = { ...record, ...live };
+  next.events = [...(record.events || []), ...events];
+  delete next.cursor;
+  return next;
+}
+
+const SUMMARY_FIELDS = [
+  'state',
+  'status',
+  'stream',
+  'model',
+  'duration_ms',
+  'headers_ms',
+  'ttfb_ms',
+  'first_output_ms',
+  'longest_gap_ms',
+  'terminal_expected',
+  'terminal_event',
+  'usage',
+  'finish_reason',
+  'output_chars',
+  'events_truncated',
+  'events_omitted',
+];
+
+function mergeLiveSummary(summary, live) {
+  const next = { ...summary };
+  for (const field of SUMMARY_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(live, field)) next[field] = live[field];
+  }
+  return next;
 }
 
 function comparisonURL(id, baseline) {
@@ -206,6 +299,8 @@ function recordSignature(record) {
   return [
     record.state,
     record.status,
+    record.model || '',
+    record.finish_reason || '',
     record.stream ? 1 : 0,
     record.duration_ms,
     record.headers_ms,
@@ -349,14 +444,29 @@ function statusClass(code) {
 
 /* ------------------------------------------------------------------ select */
 
+function clearSelection(message) {
+  state.selectionToken += 1;
+  state.selectedId = null;
+  state.exchange = null;
+  state.comparison = null;
+  state.comparisonError = '';
+  state.baselineChoice = '';
+  state.detailSig = '';
+  state.liveCursor = 0;
+  history.replaceState(null, '', location.pathname);
+  renderList();
+  renderEmpty($('detail'), message);
+}
+
 function select(id, push) {
+  state.selectionToken += 1;
   state.selectedId = id;
   state.exchange = null;
   state.comparison = null;
   state.comparisonError = '';
   state.baselineChoice = '';
   state.detailSig = '';
-  state.summarySig = '';
+  state.liveCursor = 0;
   if (push) history.pushState(null, '', '#/e/' + encodeURIComponent(id));
   renderList();
   $('detail').scrollTop = 0;
@@ -369,16 +479,7 @@ async function clearAll() {
   try {
     await fetchJSON('/api/exchanges', { method: 'DELETE' });
     state.summaries = [];
-    state.selectedId = null;
-    state.exchange = null;
-    state.comparison = null;
-    state.comparisonError = '';
-    state.baselineChoice = '';
-    state.detailSig = '';
-    state.summarySig = '';
-    history.replaceState(null, '', location.pathname);
-    renderList();
-    renderEmpty($('detail'));
+    clearSelection();
   } catch (error) {
     window.alert('Clear failed: ' + (error.message || error));
   }
@@ -611,13 +712,17 @@ function compareTab(record) {
   return nodes;
 }
 
-function chooseBaseline(id) {
+async function chooseBaseline(id) {
+  const token = state.selectionToken;
   state.baselineChoice = id;
   state.comparison = null;
   state.comparisonError = '';
   state.detailSig = '';
   renderDetail();
-  refreshDetail();
+  await refreshComparison();
+  if (state.selectionToken !== token) return;
+  state.detailSig = '';
+  renderDetail();
 }
 
 function baselineControl(comparison) {

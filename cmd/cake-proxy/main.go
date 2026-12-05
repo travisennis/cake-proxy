@@ -324,8 +324,9 @@ URL, streaming server-sent events unchanged, and records every exchange for the
 HTML inspector. Mislabeled streams are recognized from a bounded prefix and
 relayed as they arrive. Retained stream events are bounded; the final usage
 (including reported cache counts) and finish reason are still summarized. The
-inspector can compare a turn with an earlier related turn and explain a
-reported cache drop. Point cake at http://127.0.0.1:8787/v1.
+inspector loads the selected record once and then follows new events by cursor.
+It can compare a turn with an earlier related turn and explain a reported cache
+drop. Point cake at http://127.0.0.1:8787/v1.
 
 Flags:
   -listen <host:port>          listen address (default %s, $CAKE_PROXY_LISTEN)

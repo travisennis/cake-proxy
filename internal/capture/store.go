@@ -222,32 +222,68 @@ func (s *Store) List() []Summary {
 		if !ok {
 			continue
 		}
-		summary := Summary{
-			ID:               record.ID,
-			StartedAt:        record.StartedAt,
-			State:            record.State,
-			Method:           record.Method,
-			Path:             record.Path,
-			API:              record.API,
-			Model:            record.Model,
-			Status:           record.Status,
-			Stream:           record.Stream,
-			DurationMS:       record.DurationMS,
-			HeadersMS:        record.HeadersMS,
-			TTFBMS:           record.TTFBMS,
-			FirstOutputMS:    record.FirstOutputMS,
-			LongestGapMS:     record.LongestGapMS,
-			TerminalExpected: record.TerminalExpected,
-			TerminalEvent:    record.TerminalEvent,
-			FinishReason:     record.FinishReason,
-			OutputChars:      len(record.OutputText),
-			EventsTruncated:  record.EventsTruncated,
-			EventsOmitted:    record.EventsOmitted,
-		}
-		summary.Usage = cloneUsage(record.Usage)
-		out = append(out, summary)
+		out = append(out, summarize(record))
 	}
 	return out
+}
+
+// Live returns the mutable projection of one exchange together with retained
+// events at or after cursor. A cursor past the retained end is clamped, so a
+// repeated or stale read is safe and never rewinds the caller. The returned
+// event slice is always non-nil.
+func (s *Store) Live(id string, cursor int) (Live, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, ok := s.records[id]
+	if !ok {
+		return Live{}, false
+	}
+	if cursor < 0 {
+		cursor = 0
+	}
+	if cursor > len(record.Events) {
+		cursor = len(record.Events)
+	}
+	events := make([]Event, len(record.Events)-cursor)
+	copy(events, record.Events[cursor:])
+	return Live{
+		Summary:         summarize(record),
+		Cursor:          len(record.Events),
+		Events:          events,
+		OutputText:      record.OutputText,
+		Error:           record.Error,
+		CompletedAt:     record.CompletedAt,
+		ResponseHeaders: cloneHeader(record.ResponseHeaders),
+		ResponseBody:    record.ResponseBody,
+		BodyTruncated:   record.BodyTruncated,
+	}, true
+}
+
+func summarize(record *Exchange) Summary {
+	summary := Summary{
+		ID:               record.ID,
+		StartedAt:        record.StartedAt,
+		State:            record.State,
+		Method:           record.Method,
+		Path:             record.Path,
+		API:              record.API,
+		Model:            record.Model,
+		Status:           record.Status,
+		Stream:           record.Stream,
+		DurationMS:       record.DurationMS,
+		HeadersMS:        record.HeadersMS,
+		TTFBMS:           record.TTFBMS,
+		FirstOutputMS:    record.FirstOutputMS,
+		LongestGapMS:     record.LongestGapMS,
+		TerminalExpected: record.TerminalExpected,
+		TerminalEvent:    record.TerminalEvent,
+		FinishReason:     record.FinishReason,
+		OutputChars:      len(record.OutputText),
+		EventsTruncated:  record.EventsTruncated,
+		EventsOmitted:    record.EventsOmitted,
+	}
+	summary.Usage = cloneUsage(record.Usage)
+	return summary
 }
 
 // Get returns a snapshot of one exchange.

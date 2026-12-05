@@ -118,6 +118,101 @@ func TestStoreOmitEvents(t *testing.T) {
 	}
 }
 
+func TestStoreLiveCursor(t *testing.T) {
+	store := testStore(t, "", 10)
+	id := beginTestExchange(store, "m")
+	for i := 0; i < 3; i++ {
+		store.AppendEvent(id, Event{Data: i})
+	}
+
+	live, ok := store.Live(id, 0)
+	if !ok || live.Cursor != 3 || len(live.Events) != 3 || live.State != StateInFlight {
+		t.Fatalf("initial live = %#v, %v", live, ok)
+	}
+
+	live, ok = store.Live(id, 2)
+	if !ok || live.Cursor != 3 || len(live.Events) != 1 || live.Events[0].Data != 2 {
+		t.Fatalf("suffix live = %#v, %v", live, ok)
+	}
+	repeat, ok := store.Live(id, 2)
+	if !ok || repeat.Cursor != 3 || len(repeat.Events) != 1 || repeat.Events[0].Data != 2 {
+		t.Fatalf("repeat live = %#v, %v", repeat, ok)
+	}
+
+	live, ok = store.Live(id, 3)
+	if !ok || live.Cursor != 3 || live.Events == nil || len(live.Events) != 0 {
+		t.Fatalf("end live = %#v, %v", live, ok)
+	}
+	live, ok = store.Live(id, 99)
+	if !ok || live.Cursor != 3 || live.Events == nil || len(live.Events) != 0 {
+		t.Fatalf("clamped live = %#v, %v", live, ok)
+	}
+	if _, ok := store.Live("missing", 0); ok {
+		t.Fatal("missing exchange returned live data")
+	}
+}
+
+func TestStoreLiveCompletionAfterOmission(t *testing.T) {
+	store := testStore(t, "", 10)
+	id := beginTestExchange(store, "m")
+	store.AppendEvent(id, Event{Data: "kept"})
+	store.OmitEvents(id, 4)
+	store.Finish(id, Finish{
+		State:            StateComplete,
+		Status:           http.StatusOK,
+		ResponseHeaders:  map[string][]string{"Content-Type": {"application/json"}},
+		ResponseBody:     FromBytes([]byte(`{"ok":true}`)),
+		OutputText:       "done",
+		Usage:            &Usage{InputTokens: countPtr(3), OutputTokens: countPtr(2)},
+		Headers:          10 * time.Millisecond,
+		TTFB:             20 * time.Millisecond,
+		FirstOutput:      30 * time.Millisecond,
+		LongestGap:       5 * time.Millisecond,
+		TerminalExpected: "[DONE]",
+		TerminalEvent:    "[DONE]",
+	})
+
+	live, ok := store.Live(id, 1)
+	if !ok || live.Cursor != 1 || len(live.Events) != 0 {
+		t.Fatalf("live = %#v, %v", live, ok)
+	}
+	if live.State != StateComplete || live.EventsOmitted != 4 || !live.EventsTruncated {
+		t.Fatalf("completion = %#v", live)
+	}
+	if live.OutputText != "done" || live.Usage == nil || countValue(live.Usage.OutputTokens) != 2 {
+		t.Fatalf("final fields = %#v", live)
+	}
+	headers := live.ResponseHeaders["Content-Type"]
+	if len(headers) != 1 || headers[0] != "application/json" || len(live.ResponseBody.JSON) == 0 {
+		t.Fatalf("response fields = %#v", live)
+	}
+}
+
+func TestStoreLiveCompletionAtEventCap(t *testing.T) {
+	store := testStore(t, "", 10)
+	id := beginTestExchange(store, "m")
+	for i := 0; i < MaxEvents+3; i++ {
+		store.AppendEvent(id, Event{Data: i})
+	}
+	store.Finish(id, Finish{
+		State:      StateComplete,
+		Status:     http.StatusOK,
+		OutputText: "done",
+		Usage:      &Usage{InputTokens: countPtr(3), OutputTokens: countPtr(2)},
+	})
+
+	live, ok := store.Live(id, MaxEvents)
+	if !ok || live.Cursor != MaxEvents || len(live.Events) != 0 {
+		t.Fatalf("capped live = %#v, %v", live, ok)
+	}
+	if live.State != StateComplete || live.EventsOmitted != 3 || !live.EventsTruncated {
+		t.Fatalf("capped completion = %#v", live)
+	}
+	if live.Usage == nil || countValue(live.Usage.OutputTokens) != 2 {
+		t.Fatalf("capped usage = %#v", live.Usage)
+	}
+}
+
 func TestStorePersistsOmittedEvents(t *testing.T) {
 	dir := t.TempDir()
 	store := testStore(t, dir, 10)

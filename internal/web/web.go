@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"strconv"
 
 	"github.com/travisennis/cake-proxy/internal/capture"
 	"github.com/travisennis/cake-proxy/internal/compare"
@@ -60,6 +61,7 @@ func New(store *capture.Store, info Info, logger *slog.Logger) (http.Handler, er
 	mux.HandleFunc("GET /api/exchanges", h.serveList)
 	mux.HandleFunc("DELETE /api/exchanges", h.clear)
 	mux.HandleFunc("GET /api/exchanges/{id}", h.serveExchange)
+	mux.HandleFunc("GET /api/exchanges/{id}/events", h.serveEvents)
 	mux.HandleFunc("GET /api/exchanges/{id}/comparison", h.serveComparison)
 	mux.HandleFunc("GET /healthz", h.serveHealth)
 	mux.HandleFunc("/", h.notFound)
@@ -107,6 +109,29 @@ func (h *handler) serveExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, exchange)
+}
+
+func (h *handler) serveEvents(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cursor := 0
+	if values, present := r.URL.Query()["cursor"]; present {
+		if len(values) != 1 {
+			writeError(w, http.StatusBadRequest, "cursor must be a single non-negative integer")
+			return
+		}
+		parsed, err := strconv.Atoi(values[0])
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "cursor must be a non-negative integer")
+			return
+		}
+		cursor = parsed
+	}
+	live, ok := h.store.Live(id, cursor)
+	if !ok {
+		writeError(w, http.StatusNotFound, "exchange not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, live)
 }
 
 func (h *handler) serveComparison(w http.ResponseWriter, r *http.Request) {

@@ -79,6 +79,9 @@ func TestIndexAndAssets(t *testing.T) {
 	if !strings.Contains(body, "Open baseline") || !strings.Contains(body, "Cause unknown") {
 		t.Fatal("inspector does not link the baseline and label an unknown cause")
 	}
+	if !strings.Contains(body, "/events?cursor=") || !strings.Contains(body, "mergeLive") {
+		t.Fatal("inspector does not poll incremental events")
+	}
 }
 
 func TestConfig(t *testing.T) {
@@ -156,6 +159,133 @@ func TestExchangeListAndDetail(t *testing.T) {
 	}
 	if exchange.HeadersMS != 12 || exchange.LongestGapMS != 8 || exchange.TerminalExpected != "response.completed" {
 		t.Fatalf("exchange timing/terminal = %#v", exchange)
+	}
+}
+
+func TestLiveEvents(t *testing.T) {
+	store, server := testServer(t)
+	id := store.Begin(capture.Meta{
+		Method:         "POST",
+		Path:           "/v1/chat/completions",
+		API:            "chat_completions",
+		Model:          "m",
+		RequestHeaders: map[string][]string{"Authorization": {"<redacted>"}},
+		RequestBody:    capture.FromBytes([]byte(`{"model":"m"}`)),
+	})
+	for i := 0; i < 2; i++ {
+		store.AppendEvent(id, capture.Event{Data: map[string]any{"delta": i}})
+	}
+
+	response, body := get(t, server.URL+"/api/exchanges/"+id+"/events")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.StatusCode, body)
+	}
+	if strings.Contains(body, "request_body") || strings.Contains(body, "request_headers") {
+		t.Fatalf("live response repeats immutable request data: %s", body)
+	}
+	var live capture.Live
+	if err := json.Unmarshal([]byte(body), &live); err != nil {
+		t.Fatal(err)
+	}
+	if live.ID != id || live.Cursor != 2 || len(live.Events) != 2 || live.State != capture.StateInFlight {
+		t.Fatalf("initial live = %#v", live)
+	}
+
+	store.AppendEvent(id, capture.Event{Data: map[string]any{"delta": 2}})
+	response, body = get(t, server.URL+"/api/exchanges/"+id+"/events?cursor=2")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("suffix status = %d, body = %s", response.StatusCode, body)
+	}
+	live = capture.Live{}
+	if err := json.Unmarshal([]byte(body), &live); err != nil {
+		t.Fatal(err)
+	}
+	if live.Cursor != 3 || len(live.Events) != 1 {
+		t.Fatalf("suffix live = %#v", live)
+	}
+
+	_, body = get(t, server.URL+"/api/exchanges/"+id+"/events?cursor=2")
+	var repeat capture.Live
+	if err := json.Unmarshal([]byte(body), &repeat); err != nil {
+		t.Fatal(err)
+	}
+	if repeat.Cursor != 3 || len(repeat.Events) != 1 {
+		t.Fatalf("repeat live = %#v", repeat)
+	}
+
+	_, body = get(t, server.URL+"/api/exchanges/"+id+"/events?cursor=3")
+	if !strings.Contains(body, `"events":[]`) {
+		t.Fatalf("empty live body = %s", body)
+	}
+	var end capture.Live
+	if err := json.Unmarshal([]byte(body), &end); err != nil {
+		t.Fatal(err)
+	}
+	if end.Cursor != 3 || end.Events == nil || len(end.Events) != 0 {
+		t.Fatalf("end live = %#v", end)
+	}
+
+	_, body = get(t, server.URL+"/api/exchanges/"+id+"/events?cursor=99")
+	var clamped capture.Live
+	if err := json.Unmarshal([]byte(body), &clamped); err != nil {
+		t.Fatal(err)
+	}
+	if clamped.Cursor != 3 || clamped.Events == nil || len(clamped.Events) != 0 {
+		t.Fatalf("clamped live = %#v", clamped)
+	}
+
+	for _, query := range []string{"?cursor=-1", "?cursor=nope", "?cursor=1&cursor=2"} {
+		response, body := get(t, server.URL+"/api/exchanges/"+id+"/events"+query)
+		if response.StatusCode != http.StatusBadRequest {
+			t.Fatalf("cursor %q status = %d, body = %s", query, response.StatusCode, body)
+		}
+	}
+	response, body = get(t, server.URL+"/api/exchanges/nope/events")
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing status = %d, body = %s", response.StatusCode, body)
+	}
+}
+
+func TestLiveEventsCompletionAfterOmission(t *testing.T) {
+	store, server := testServer(t)
+	id := store.Begin(capture.Meta{Method: "POST", Path: "/v1/responses", API: "responses", Model: "m"})
+	store.AppendEvent(id, capture.Event{Name: "response.output_text.delta", Data: map[string]any{"delta": "hi"}})
+	store.OmitEvents(id, 4)
+	store.Finish(id, capture.Finish{
+		State:            capture.StateComplete,
+		Status:           http.StatusOK,
+		ResponseHeaders:  map[string][]string{"Content-Type": {"application/json"}},
+		ResponseBody:     capture.FromBytes([]byte(`{"ok":true}`)),
+		OutputText:       "done",
+		Usage:            &capture.Usage{InputTokens: countPtr(3), OutputTokens: countPtr(2)},
+		Headers:          10 * time.Millisecond,
+		TTFB:             20 * time.Millisecond,
+		FirstOutput:      30 * time.Millisecond,
+		LongestGap:       5 * time.Millisecond,
+		TerminalExpected: "response.completed",
+		TerminalEvent:    "response.completed",
+	})
+
+	response, body := get(t, server.URL+"/api/exchanges/"+id+"/events?cursor=1")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.StatusCode, body)
+	}
+	var live capture.Live
+	if err := json.Unmarshal([]byte(body), &live); err != nil {
+		t.Fatal(err)
+	}
+	if live.Cursor != 1 || len(live.Events) != 0 || live.State != capture.StateComplete {
+		t.Fatalf("completion live = %#v", live)
+	}
+	if live.EventsOmitted != 4 || !live.EventsTruncated {
+		t.Fatalf("omission fields = %#v", live)
+	}
+	if live.OutputText != "done" || live.Usage == nil || countValue(live.Usage.OutputTokens) != 2 {
+		t.Fatalf("final fields = %#v", live)
+	}
+	headers := live.ResponseHeaders["Content-Type"]
+	if len(headers) != 1 || headers[0] != "application/json" || len(live.ResponseBody.JSON) == 0 {
+		t.Fatalf("response fields = %#v", live)
 	}
 }
 
