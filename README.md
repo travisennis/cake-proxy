@@ -129,6 +129,31 @@ are rewritten with the redacted query before they are recorded, logged, or
 returned to the client. Request and response bodies are stored verbatim, so the
 store contains prompts, tool output, and model responses: treat it as sensitive.
 
+## TLS trust for a private upstream
+
+By default the proxy verifies an HTTPS upstream against the platform's system
+roots. Add `-upstream-ca-file <pem>` when the upstream uses a private CA or a
+self-signed certificate. The file is read once at startup, and every PEM
+certificate in it is appended to the system roots used by the proxy's outbound
+connection. The system roots are not replaced, and chain and hostname
+verification remain enabled. The host in `-upstream` must still appear in the
+server certificate's DNS or IP subject alternative names.
+
+Put the trust anchor in the file: the root CA certificate that anchors the
+upstream's chain, or the self-signed server certificate itself. A server
+normally presents its leaf and any intermediate certificates; include the root
+here, plus an intermediate only when the upstream does not present it. The flag
+is valid only with an `https` upstream. A missing, unreadable, or PEM-less file
+stops startup with an error that names the path.
+
+For a local provider listening with TLS on `localhost:9443`:
+
+```sh
+cake-proxy \
+  -upstream https://localhost:9443/v1 \
+  -upstream-ca-file ~/.config/local-provider/ca.pem
+```
+
 ## Endpoints and path mapping
 
 | Proxy path | Upstream path |

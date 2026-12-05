@@ -61,6 +61,23 @@ Transport and request-build errors are rewritten with the target URL's query
 redacted before they reach the record, logs, or the client. Request and response
 bodies are stored verbatim; the UI and API are loopback-only.
 
+## Upstream TLS trust
+
+The outbound client uses Go's standard TLS verification. Without
+`-upstream-ca-file` it uses the platform's system roots. With the flag, startup
+reads a PEM bundle, obtains `x509.SystemCertPool()`, appends every certificate
+in the bundle, and assigns the augmented pool to the transport's
+`TLSClientConfig.RootCAs`. The system roots are not replaced. No code sets
+`InsecureSkipVerify` or overrides verification, so chain, expiration, and
+hostname checks still run against the host in `-upstream`.
+
+A private root CA belongs in the file; the upstream normally presents its leaf
+and intermediate certificates. Include an intermediate only when the upstream
+omits it. For a self-signed provider the server certificate is its own trust
+anchor. The file is read once at startup. An unreadable file, a PEM-less file,
+or a system-pool load failure stops startup, and an `http` upstream rejects the
+flag because it would have no effect.
+
 ## Streaming
 
 The relay loop is deliberately simple: `Read` → append to the bounded capture
@@ -241,8 +258,11 @@ authentication, so it is only appropriate on a trusted network.
   detection, ordinary JSON and JSON errors, client cancellation, error
   pass-through, oversize rejection, redirect pass-through, query redaction,
   malformed-query omission, transport-error URL redaction, the configured
-  credential header, the stream event cap boundary, and an omitted oversized
-  frame followed by a terminal event.
+  credential header, the stream event cap boundary, an omitted oversized
+  frame followed by a terminal event, private-CA trust, default rejection of
+  a self-signed upstream, hostname mismatch, unrelated-root rejection, and
+  invalid CA-file startup errors.
 - `internal/web`: index/assets, config, list/detail, comparison selection and
   cache evidence, clear, 404.
-- `cmd/cake-proxy`: listen validation and public base formatting.
+- `cmd/cake-proxy`: listen validation, public base formatting, usage text, and
+  flag wiring.

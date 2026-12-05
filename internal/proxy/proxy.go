@@ -6,6 +6,8 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +32,7 @@ type Options struct {
 	Upstream          *url.URL
 	UpstreamKey       string
 	UpstreamKeyHeader string
+	UpstreamCAFile    string
 	Store             *capture.Store
 	MaxBodyBytes      int64
 	Logger            *slog.Logger
@@ -66,8 +70,20 @@ func New(opts Options) (*Proxy, error) {
 	if upstream.RawQuery != "" || upstream.Fragment != "" {
 		return nil, errors.New("upstream URL must not include a query or fragment")
 	}
+	if opts.UpstreamCAFile != "" && upstream.Scheme != "https" {
+		return nil, errors.New("-upstream-ca-file requires an https upstream")
+	}
 	upstream.Path = strings.TrimRight(upstream.Path, "/")
 	upstream.RawPath = ""
+
+	var tlsConfig *tls.Config
+	if opts.UpstreamCAFile != "" {
+		roots, err := loadUpstreamCAs(opts.UpstreamCAFile)
+		if err != nil {
+			return nil, err
+		}
+		tlsConfig = &tls.Config{RootCAs: roots}
+	}
 
 	keyHeader := opts.UpstreamKeyHeader
 	if keyHeader == "" {
@@ -87,6 +103,7 @@ func New(opts Options) (*Proxy, error) {
 		DisableCompression:    true,
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout:   15 * time.Second,
+		TLSClientConfig:       tlsConfig,
 		ExpectContinueTimeout: time.Second,
 		IdleConnTimeout:       90 * time.Second,
 		MaxIdleConns:          16,
@@ -109,6 +126,28 @@ func New(opts Options) (*Proxy, error) {
 		openCode: isOpenCodeHost(upstream.Hostname()),
 		now:      time.Now,
 	}, nil
+}
+
+// loadUpstreamCAs appends the PEM certificates at path to the platform's
+// system roots. A private CA belongs in this file; a leaf issued by that CA
+// normally arrives in the upstream's presented chain. A self-signed server
+// certificate is its own trust anchor and belongs here.
+func loadUpstreamCAs(path string) (*x509.CertPool, error) {
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read -upstream-ca-file %q: %w", path, err)
+	}
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, fmt.Errorf("load system certificate pool: %w", err)
+	}
+	if roots == nil {
+		return nil, errors.New("load system certificate pool: no system roots available")
+	}
+	if !roots.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("-upstream-ca-file %q contains no PEM-encoded certificates", path)
+	}
+	return roots, nil
 }
 
 // Upstream reports the configured upstream base URL.

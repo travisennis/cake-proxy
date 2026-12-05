@@ -49,6 +49,7 @@ func run(args []string) int {
 	flags.Usage = func() { usage(os.Stderr) }
 	listen := flags.String("listen", envOr("CAKE_PROXY_LISTEN", defaultListen), "listen address (host:port)")
 	upstream := flags.String("upstream", os.Getenv("CAKE_PROXY_UPSTREAM"), "upstream base URL, for example https://opencode.ai/inference/go/openai/v1")
+	upstreamCAFile := flags.String("upstream-ca-file", "", "PEM CA bundle to add to system trust for an HTTPS upstream")
 	keyEnv := flags.String("upstream-key-env", "", "environment variable holding the upstream credential; replaces the client's credential")
 	keyHeader := flags.String("upstream-key-header", "Authorization", "header that carries the upstream credential")
 	dataDir := flags.String("data-dir", envOr("CAKE_PROXY_DATA_DIR", defaultDataDir()), "capture store directory; empty keeps records in memory")
@@ -111,6 +112,7 @@ func run(args []string) int {
 		Upstream:          upstreamURL,
 		UpstreamKey:       upstreamKey,
 		UpstreamKeyHeader: *keyHeader,
+		UpstreamCAFile:    *upstreamCAFile,
 		Store:             store,
 		MaxBodyBytes:      *maxBodyMB << 20,
 		Logger:            logger,
@@ -151,7 +153,7 @@ func run(args []string) int {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	printStartup(*listen, relay.Upstream(), *dataDir, *keep, *keyEnv, *keyHeader, upstreamKey != "")
+	printStartup(*listen, relay.Upstream(), *dataDir, *keep, *keyEnv, *keyHeader, *upstreamCAFile, upstreamKey != "")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -224,7 +226,7 @@ func hostGuard(next http.Handler, allowed map[string]bool) http.Handler {
 	})
 }
 
-func printStartup(listen, upstream, dataDir string, keep int, keyEnv, keyHeader string, keySet bool) {
+func printStartup(listen, upstream, dataDir string, keep int, keyEnv, keyHeader, upstreamCAFile string, keySet bool) {
 	base := publicBase(listen)
 	retention := "all exchanges kept"
 	if keep > 0 {
@@ -237,6 +239,9 @@ func printStartup(listen, upstream, dataDir string, keep int, keyEnv, keyHeader 
 	fmt.Printf("cake-proxy %s\n", version.Version)
 	fmt.Printf("  inspector  %s/\n", base)
 	fmt.Printf("  upstream   %s\n", upstream)
+	if upstreamCAFile != "" {
+		fmt.Printf("  upstream CA %s (added to system roots)\n", upstreamCAFile)
+	}
 	fmt.Printf("  data       %s (%s)\n", data, retention)
 	if keySet {
 		fmt.Printf("  credential $%s substituted into %s\n", keyEnv, keyHeader)
@@ -325,6 +330,8 @@ reported cache drop. Point cake at http://127.0.0.1:8787/v1.
 Flags:
   -listen <host:port>          listen address (default %s, $CAKE_PROXY_LISTEN)
   -upstream <url>              upstream base URL ($CAKE_PROXY_UPSTREAM)
+  -upstream-ca-file <pem>      add PEM CA certificates to system trust for the
+                               HTTPS upstream; chain and hostname checks stay on
   -upstream-key-env <name>     replace the client credential with $<name>
   -upstream-key-header <name>  credential header (default Authorization)
   -data-dir <path>             capture store (default $CAKE_PROXY_DATA_DIR or
@@ -337,5 +344,11 @@ The client credential is forwarded unless -upstream-key-env is set. The real
 credential is never written to the capture store; credential headers, including
 the configured -upstream-key-header, are redacted. An unparseable query is
 omitted from diagnostics, and target URLs in proxy error text are sanitized.
+
+-upstream-ca-file augments the system roots only for the proxy-to-upstream
+connection. Use the root CA that anchors the upstream chain, plus an
+intermediate only if the upstream omits it; for a self-signed local provider,
+include the self-signed certificate. The upstream URL host must still appear
+in the certificate, and an HTTP upstream rejects the flag.
 `, defaultListen)
 }

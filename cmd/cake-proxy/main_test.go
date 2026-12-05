@@ -1,10 +1,57 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestRunRejectsMissingUpstreamCA(t *testing.T) {
+	readStderr, writeStderr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = writeStderr
+	code := run([]string{
+		"-upstream", "https://upstream.test",
+		"-upstream-ca-file", filepath.Join(t.TempDir(), "missing.pem"),
+		"-data-dir", "",
+	})
+	os.Stderr = old
+	writeStderr.Close()
+	output, err := io.ReadAll(readStderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 2 {
+		t.Fatalf("exit code = %d, stderr = %s", code, output)
+	}
+	for _, want := range []string{"read -upstream-ca-file", "missing.pem"} {
+		if !strings.Contains(string(output), want) {
+			t.Fatalf("stderr missing %q: %s", want, output)
+		}
+	}
+}
+
+func TestUsageMentionsUpstreamCAFile(t *testing.T) {
+	var out bytes.Buffer
+	usage(&out)
+	for _, want := range []string{
+		"-upstream-ca-file <pem>",
+		"chain and hostname checks stay on",
+		"rejects the flag",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("usage missing %q:\n%s", want, out.String())
+		}
+	}
+}
 
 func TestPublicBase(t *testing.T) {
 	cases := map[string]string{
