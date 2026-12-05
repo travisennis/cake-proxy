@@ -235,6 +235,16 @@ That blocks a DNS-rebinding page from reading stored prompts through the
 browser. A remote bind (`-allow-remote`) skips the check and has no
 authentication, so it is only appropriate on a trusted network.
 
+## Source layout
+
+- `cmd/cake-proxy` — flags, server wiring, startup message
+- `internal/proxy` — transparent relay and stream capture
+- `internal/capture` — in-memory and on-disk exchange store
+- `internal/openai` — usage, model, and output-text extraction for both APIs
+- `internal/compare` — related-turn selection, prompt structure diff, cache drop
+- `internal/sse` — incremental server-sent event parser
+- `internal/web` — embedded inspector UI and JSON API
+
 ## Testing
 
 - `internal/sse`: chunk boundaries, CRLF, multi-line data, comments, flush,
