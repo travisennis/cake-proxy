@@ -124,6 +124,36 @@ always wins, so no token is counted twice. The inspector shows cached / input
 and a percentage when input is positive. A reported cache zero stays `0`, while
 an omitted count shows `unreported`.
 
+## Comparing related turns
+
+A comparison is read-time only. It never changes a record. `internal/compare`
+filters earlier exchanges to the same upstream origin, API, and exact model,
+and orders them newest first. `x-opencode-session`, `Openai-Session-Id`,
+`X-Openai-Session`, `X-Session-Id`, and `Session-Id` are recognized as explicit
+session identities. If the current request has one, the latest earlier complete
+exchange with the same identity is selected automatically. Otherwise the
+response includes every eligible earlier exchange and the inspector asks the
+user to pick a baseline with `?baseline=<id>`.
+
+The prompt comparison parses both captured request bodies as JSON objects. It
+compares three ordered sequences independently: instructions (top-level
+`instructions` plus system/developer messages or input items), `tools`, and
+Chat `messages` or Responses `input` items. A Responses string input is treated
+as one user message. JSON object key order and insignificant whitespace do not
+count as changes. Each changed sequence reports the first differing index, the
+baseline and current item previews, and whether the turn is append-only or the
+same tools are reordered. Missing or non-JSON request bodies mark the prompt
+evidence incomplete rather than inventing a diff.
+
+Cache comparison uses the same optional presence rules as the record. Both
+sides must report a cache count before a drop can be claimed. A lower current
+count is a reported drop; the response keeps the baseline and current usage
+separate and describes the visible request difference as a possible
+explanation. Identical visible inputs, an incomplete request capture, provider
+eviction, and provider rerouting all leave the cause unknown. An automatic
+drop requires a complete same-session baseline; no baseline or missing cache
+telemetry produces no drop.
+
 ## Record schema
 
 One JSON file per finished exchange at `<data-dir>/exchanges/<id>.json`. The
@@ -149,8 +179,11 @@ top-level fields:
 | `error` | proxy or relay failure text |
 
 `GET /api/exchanges` returns list summaries newest first.
-`GET /api/exchanges/{id}` returns the full record. `DELETE /api/exchanges`
-clears memory and disk. `GET /api/config` describes the running instance.
+`GET /api/exchanges/{id}` returns the full record.
+`GET /api/exchanges/{id}/comparison` returns the related-turn comparison;
+`?baseline=<id>` selects an eligible earlier exchange explicitly.
+`DELETE /api/exchanges` clears memory and disk. `GET /api/config` describes the
+running instance.
 
 ## Storage and retention
 
@@ -173,9 +206,12 @@ caps.
 The UI is embedded in the binary (`internal/web/static`) and needs no build
 step or network access. It polls `/api/exchanges` every 1.2 seconds, refreshes
 the selected record while it is in flight, and renders request messages, tool
-calls, responses, raw JSON, stream events, and headers. All provider content is
-rendered with `textContent`, never as HTML, under a same-origin CSP. Tab
-selection, scroll position, and open event rows are preserved across refreshes.
+calls, responses, raw JSON, stream events, and headers. The comparison tab
+shows the selected baseline, a baseline picker, separate current and baseline
+cache usage, and the first difference in each changed prompt section. A
+baseline link opens that earlier exchange. All provider content is rendered
+with `textContent`, never as HTML, under a same-origin CSP. Tab selection,
+scroll position, and open event rows are preserved across refreshes.
 
 A loopback listener rejects `Host` headers that do not name a loopback host.
 That blocks a DNS-rebinding page from reading stored prompts through the
@@ -190,17 +226,23 @@ authentication, so it is only appropriate on a trusted network.
   bounded incremental stream summary, meaningful-output detection, terminal
   signal names, cache presence, DeepSeek hit/miss derivation, and cache
   precedence for overlapping representations.
+- `internal/compare`: session-aware baseline selection, upstream/API/model
+  filtering, changed instructions, reordered tools, append-only turns,
+  incomplete request evidence, and cache drops with unknown or possible causes.
 - `internal/capture`: lifecycle, persistence, interrupted records, retention,
   redaction, omitted-event counts, live response/timing fields, and cache
   presence through a reload including legacy records.
 - `internal/proxy`: path mapping, header and credential handling, verbatim
   relay, incremental SSE delivery (the test blocks the upstream until the
   client has read the first event), early recognition of a mislabeled stream
-  from a split prefix and a leading heartbeat, tool-delta timing, terminal
+  from a split prefix and a leading heartbeat, a two-turn session where the
+  second stream exceeds the event cap and still reports terminal usage and a
+  changed first instruction, tool-delta timing, terminal
   detection, ordinary JSON and JSON errors, client cancellation, error
   pass-through, oversize rejection, redirect pass-through, query redaction,
   malformed-query omission, transport-error URL redaction, the configured
   credential header, the stream event cap boundary, and an omitted oversized
   frame followed by a terminal event.
-- `internal/web`: index/assets, config, list/detail, clear, 404.
+- `internal/web`: index/assets, config, list/detail, comparison selection and
+  cache evidence, clear, 404.
 - `cmd/cake-proxy`: listen validation and public base formatting.

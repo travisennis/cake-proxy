@@ -6,6 +6,9 @@ const state = {
   summaries: [],
   selectedId: null,
   exchange: null,
+  comparison: null,
+  comparisonError: '',
+  baselineChoice: '',
   detailSig: '',
   summarySig: '',
   config: null,
@@ -18,6 +21,7 @@ const state = {
 
 const TABS = [
   ['messages', 'Messages'],
+  ['compare', 'Compare'],
   ['response', 'Response'],
   ['request', 'Request body'],
   ['raw', 'Response body'],
@@ -91,6 +95,9 @@ async function boot() {
     if (!next) {
       state.selectedId = null;
       state.exchange = null;
+      state.comparison = null;
+      state.comparisonError = '';
+      state.baselineChoice = '';
       renderList();
       renderEmpty($('detail'));
     }
@@ -145,6 +152,7 @@ async function poll() {
 async function refreshDetail() {
   const id = state.selectedId;
   if (!id) return;
+  const baseline = state.baselineChoice;
   let record;
   try {
     record = await fetchJSON('/api/exchanges/' + encodeURIComponent(id));
@@ -152,17 +160,46 @@ async function refreshDetail() {
     if (state.selectedId !== id) return;
     state.selectedId = null;
     state.exchange = null;
+    state.comparison = null;
+    state.comparisonError = '';
+    state.baselineChoice = '';
     history.replaceState(null, '', location.pathname);
     renderList();
     renderEmpty($('detail'), String(error.message || error));
     return;
   }
-  if (state.selectedId !== id) return;
-  const sig = recordSignature(record);
+  if (state.selectedId !== id || state.baselineChoice !== baseline) return;
+
+  let comparison = null;
+  let comparisonError = '';
+  try {
+    comparison = await fetchJSON(comparisonURL(id, baseline));
+  } catch (error) {
+    comparisonError = String(error.message || error);
+  }
+  if (state.selectedId !== id || state.baselineChoice !== baseline) return;
+
   state.exchange = record;
+  state.comparison = comparison;
+  state.comparisonError = comparisonError;
+  const sig = [
+    recordSignature(record),
+    comparisonSignature(comparison),
+    comparisonError,
+  ].join('|');
   if (sig === state.detailSig) return;
   state.detailSig = sig;
   renderDetail();
+}
+
+function comparisonURL(id, baseline) {
+  let url = '/api/exchanges/' + encodeURIComponent(id) + '/comparison';
+  if (baseline) url += '?baseline=' + encodeURIComponent(baseline);
+  return url;
+}
+
+function comparisonSignature(comparison) {
+  return comparison ? JSON.stringify(comparison) : '';
 }
 
 function recordSignature(record) {
@@ -315,6 +352,9 @@ function statusClass(code) {
 function select(id, push) {
   state.selectedId = id;
   state.exchange = null;
+  state.comparison = null;
+  state.comparisonError = '';
+  state.baselineChoice = '';
   state.detailSig = '';
   state.summarySig = '';
   if (push) history.pushState(null, '', '#/e/' + encodeURIComponent(id));
@@ -331,6 +371,9 @@ async function clearAll() {
     state.summaries = [];
     state.selectedId = null;
     state.exchange = null;
+    state.comparison = null;
+    state.comparisonError = '';
+    state.baselineChoice = '';
     state.detailSig = '';
     state.summarySig = '';
     history.replaceState(null, '', location.pathname);
@@ -394,6 +437,12 @@ function detailHead(record) {
     }
     const cache = cacheUsage(record.usage);
     if (cache) chips.push(chip('cached', cache.text, cache.tone));
+  }
+  if (state.comparison && state.comparison.baseline_id) {
+    chips.push(chip('baseline', shortId(state.comparison.baseline_id)));
+  }
+  if (state.comparison && state.comparison.cache && state.comparison.cache.drop) {
+    chips.push(chip('cache drop', '-' + formatCount(state.comparison.cache.drop_tokens), 'bad'));
   }
   if (record.finish_reason) chips.push(chip('finish', record.finish_reason));
   if (record.terminal_expected) {
@@ -509,6 +558,8 @@ function tabContent(record, openEvents) {
   switch (state.tab) {
     case 'messages':
       return requestTab(record);
+    case 'compare':
+      return compareTab(record);
     case 'response':
       return responseTab(record);
     case 'request':
@@ -521,6 +572,270 @@ function tabContent(record, openEvents) {
       return headersTab(record);
     default:
       return requestTab(record);
+  }
+}
+
+/* ------------------------------------------------------------------ compare */
+
+function compareTab(record) {
+  if (state.comparisonError) {
+    return [
+      el('div', { class: 'banner' }, 'Comparison unavailable: ' + state.comparisonError),
+      el(
+        'div',
+        { class: 'compare-control' },
+        el(
+          'button',
+          { class: 'ghost', type: 'button', onclick: () => chooseBaseline('') },
+          'Use automatic baseline',
+        ),
+      ),
+    ];
+  }
+  const comparison = state.comparison;
+  if (!comparison) return [el('div', { class: 'empty-tab' }, 'Loading comparison…')];
+
+  const nodes = [];
+  if (comparison.notes && comparison.notes.length) {
+    nodes.push(
+      el(
+        'div',
+        { class: 'compare-notes' },
+        ...comparison.notes.map((note) => el('div', {}, note)),
+      ),
+    );
+  }
+  nodes.push(baselineControl(comparison));
+  nodes.push(cacheComparison(comparison.cache || {}));
+  if (comparison.baseline_id) nodes.push(promptComparison(comparison.prompt || {}));
+  return nodes;
+}
+
+function chooseBaseline(id) {
+  state.baselineChoice = id;
+  state.comparison = null;
+  state.comparisonError = '';
+  state.detailSig = '';
+  renderDetail();
+  refreshDetail();
+}
+
+function baselineControl(comparison) {
+  const candidates = comparison.candidates || [];
+  if (!candidates.length) {
+    return el(
+      'div',
+      { class: 'compare-control' },
+      el('span', { class: 'muted' }, 'No earlier exchange matched the same upstream, API, and model.'),
+    );
+  }
+
+  const autoLabel =
+    comparison.selection === 'session'
+      ? 'Auto: same session (' + shortId(comparison.baseline_id) + ')'
+      : 'Auto: no same-session baseline';
+  const baselineSelect = el(
+    'select',
+    {
+      class: 'baseline-select',
+      'aria-label': 'Comparison baseline',
+      onchange: (event) => chooseBaseline(event.target.value),
+    },
+    el('option', { value: '' }, autoLabel),
+    ...candidates.map((candidate) =>
+      el('option', { value: candidate.id }, candidateLabel(candidate)),
+    ),
+  );
+  baselineSelect.value = state.baselineChoice || '';
+
+  const nodes = [
+    el(
+      'div',
+      { class: 'compare-control' },
+      el('span', { class: 'compare-label' }, 'Baseline'),
+      baselineSelect,
+    ),
+  ];
+  if (comparison.baseline_id) {
+    const selected = candidates.find((candidate) => candidate.id === comparison.baseline_id);
+    nodes.push(
+      el(
+        'div',
+        { class: 'compare-baseline' },
+        el(
+          'button',
+          {
+            class: 'link',
+            type: 'button',
+            title: comparison.baseline_id,
+            onclick: () => select(comparison.baseline_id, true),
+          },
+          'Open baseline ' + shortId(comparison.baseline_id),
+        ),
+        selected ? el('span', { class: 'muted' }, baselineDetail(selected)) : null,
+      ),
+    );
+  }
+  return el('div', { class: 'compare-baseline-block' }, ...nodes);
+}
+
+function baselineDetail(candidate) {
+  const parts = [formatDateTime(candidate.started_at), candidate.state];
+  if (candidate.same_session) parts.push('same session');
+  else if (candidate.session) parts.push('session ' + shortValue(candidate.session));
+  return parts.filter(Boolean).join(' · ');
+}
+
+function candidateLabel(candidate) {
+  const parts = [formatDateTime(candidate.started_at), shortId(candidate.id)];
+  if (candidate.same_session) parts.push('same session');
+  else if (candidate.session) parts.push('session ' + shortValue(candidate.session));
+  if (candidate.state && candidate.state !== 'complete') parts.push(candidate.state);
+  return parts.join(' · ');
+}
+
+function cacheComparison(cache) {
+  const nodes = [
+    el('div', { class: 'section-title' }, 'Cache reuse'),
+    el(
+      'div',
+      { class: 'compare-grid' },
+      compareUsageCard('Current', cache.current_usage),
+      cache.baseline_usage
+        ? compareUsageCard('Baseline', cache.baseline_usage)
+        : el(
+            'article',
+            { class: 'message compare-card' },
+            el('div', { class: 'message-head' }, el('span', { class: 'role' }, 'Baseline')),
+            el('div', { class: 'compare-values muted' }, 'No baseline selected.'),
+          ),
+    ),
+  ];
+  if (cache.drop) {
+    nodes.push(
+      el(
+        'div',
+        { class: 'banner' },
+        `Reported cache drop: ${formatCount(cache.drop_tokens)} fewer cached input tokens.`,
+      ),
+    );
+    nodes.push(el('div', { class: 'chips' }, chip('Cause unknown', '', 'bad')));
+  }
+  if (cache.explanation) {
+    nodes.push(el('div', { class: 'compare-explanation' }, cache.explanation));
+  }
+  return el('section', {}, ...nodes);
+}
+
+function compareUsageCard(label, usage) {
+  const nodes = [];
+  if (!usage) {
+    nodes.push(el('div', { class: 'muted' }, 'No usage reported.'));
+  } else {
+    if (hasCount(usage.input_tokens)) {
+      nodes.push(el('div', {}, 'input ' + formatCount(usage.input_tokens)));
+    }
+    if (hasCount(usage.output_tokens)) {
+      nodes.push(el('div', {}, 'output ' + formatCount(usage.output_tokens)));
+    }
+    const cache = cacheUsage(usage);
+    if (cache) nodes.push(el('div', {}, 'cached ' + cache.text));
+  }
+  return el(
+    'article',
+    { class: 'message compare-card' },
+    el('div', { class: 'message-head' }, el('span', { class: 'role' }, label)),
+    el('div', { class: 'compare-values' }, ...nodes),
+  );
+}
+
+function promptComparison(prompt) {
+  const nodes = [el('div', { class: 'section-title' }, 'Visible request changes')];
+  if (!prompt.complete) {
+    nodes.push(
+      el(
+        'div',
+        { class: 'banner' },
+        'Prompt evidence is incomplete: the request body is missing or not a JSON object for one of the exchanges.',
+      ),
+    );
+    return nodes;
+  }
+  if (prompt.identical) {
+    nodes.push(el('div', { class: 'muted' }, 'Visible request inputs are identical.'));
+    return nodes;
+  }
+
+  const sections = prompt.sections || [];
+  for (const section of sections) {
+    if (section.changed) nodes.push(comparisonSection(section));
+  }
+  const unchanged = sections.filter((section) => section.present && !section.changed);
+  if (unchanged.length) {
+    nodes.push(
+      el(
+        'div',
+        { class: 'compare-unchanged' },
+        'Unchanged: ' + unchanged.map((section) => sectionLabel(section.name)).join(', '),
+      ),
+    );
+  }
+  return nodes;
+}
+
+function comparisonSection(section) {
+  const chips = [];
+  if (section.first_difference) {
+    chips.push(chip('first difference', section.first_difference, 'warn'));
+  }
+  if (section.reordered) chips.push(chip('order', 'reordered', 'warn'));
+  if (section.append_only) chips.push(chip('kind', 'append-only', 'good'));
+  if (section.prefix_unchanged) chips.push(chip('prefix', 'unchanged', 'good'));
+  chips.push(chip('items', `${section.baseline_count} -> ${section.current_count}`));
+
+  const previews = [];
+  if (section.baseline_preview) {
+    previews.push(previewBlock('Baseline', section.baseline_preview));
+  }
+  if (section.current_preview) {
+    previews.push(previewBlock('Current', section.current_preview));
+  }
+
+  return el(
+    'article',
+    { class: 'message compare-section' },
+    el(
+      'div',
+      { class: 'message-head' },
+      el('span', { class: 'role' }, sectionLabel(section.name)),
+    ),
+    el('div', { class: 'chips' }, ...chips),
+    section.detail ? el('div', { class: 'compare-detail' }, section.detail) : null,
+    previews.length ? el('div', { class: 'compare-previews' }, ...previews) : null,
+  );
+}
+
+function previewBlock(label, value) {
+  return el(
+    'div',
+    { class: 'compare-preview' },
+    el('div', { class: 'compare-label' }, label),
+    el('pre', { class: 'content' }, value),
+  );
+}
+
+function sectionLabel(name) {
+  switch (name) {
+    case 'instructions':
+      return 'Instructions';
+    case 'tools':
+      return 'Tools';
+    case 'input':
+      return 'Input';
+    case 'messages':
+      return 'Messages';
+    default:
+      return name || 'Section';
   }
 }
 
@@ -1105,6 +1420,16 @@ function formatCount(value) {
   if (number < 1000) return String(number);
   if (number < 1000000) return (number / 1000).toFixed(number < 10000 ? 2 : 1) + 'k';
   return (number / 1000000).toFixed(2) + 'M';
+}
+
+function shortId(id) {
+  if (!id) return '';
+  return id.length <= 22 ? id : id.slice(0, 10) + '…' + id.slice(-8);
+}
+
+function shortValue(value) {
+  if (!value) return '';
+  return value.length <= 24 ? value : value.slice(0, 10) + '…' + value.slice(-8);
 }
 
 function formatPercent(part, whole) {

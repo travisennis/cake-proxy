@@ -4,11 +4,13 @@ package web
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"net/http"
 
 	"github.com/travisennis/cake-proxy/internal/capture"
+	"github.com/travisennis/cake-proxy/internal/compare"
 )
 
 //go:embed static
@@ -58,6 +60,7 @@ func New(store *capture.Store, info Info, logger *slog.Logger) (http.Handler, er
 	mux.HandleFunc("GET /api/exchanges", h.serveList)
 	mux.HandleFunc("DELETE /api/exchanges", h.clear)
 	mux.HandleFunc("GET /api/exchanges/{id}", h.serveExchange)
+	mux.HandleFunc("GET /api/exchanges/{id}/comparison", h.serveComparison)
 	mux.HandleFunc("GET /healthz", h.serveHealth)
 	mux.HandleFunc("/", h.notFound)
 	return mux, nil
@@ -104,6 +107,42 @@ func (h *handler) serveExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, exchange)
+}
+
+func (h *handler) serveComparison(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	current, ok := h.store.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "exchange not found")
+		return
+	}
+
+	summaries := h.store.List()
+	earlier := make([]capture.Exchange, 0, len(summaries))
+	for _, summary := range summaries {
+		if summary.ID == id || !summary.StartedAt.Before(current.StartedAt) {
+			continue
+		}
+		if summary.API != current.API || summary.Model != current.Model {
+			continue
+		}
+		exchange, ok := h.store.Get(summary.ID)
+		if ok {
+			earlier = append(earlier, exchange)
+		}
+	}
+
+	result, err := compare.Build(current, earlier, r.URL.Query().Get("baseline"))
+	if errors.Is(err, compare.ErrBaseline) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		h.log.Error("compare exchanges", "id", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "compare exchanges")
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (h *handler) clear(w http.ResponseWriter, r *http.Request) {

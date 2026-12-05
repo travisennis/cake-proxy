@@ -70,6 +70,15 @@ func TestIndexAndAssets(t *testing.T) {
 	if !strings.Contains(body, "cached_input_tokens") || !strings.Contains(body, "unreported") {
 		t.Fatal("inspector does not render cache presence")
 	}
+	if !strings.Contains(body, "/comparison") || !strings.Contains(body, "Visible request changes") {
+		t.Fatal("inspector does not render related-turn comparisons")
+	}
+	if !strings.Contains(body, "cache drop") || !strings.Contains(body, "compareUsageCard") {
+		t.Fatal("inspector does not render cache-drop comparison evidence")
+	}
+	if !strings.Contains(body, "Open baseline") || !strings.Contains(body, "Cause unknown") {
+		t.Fatal("inspector does not link the baseline and label an unknown cause")
+	}
 }
 
 func TestConfig(t *testing.T) {

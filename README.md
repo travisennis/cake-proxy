@@ -68,6 +68,13 @@ go install github.com/travisennis/cake-proxy/cmd/cake-proxy@v0.1.0
 - provider-reported usage including cached input / input tokens and their share
   when input is positive; a reported zero stays visible while a missing cache
   count reads `unreported`
+- a comparison tab for the selected exchange: earlier exchanges are limited to
+  the same upstream, API, and model; a matching explicit session header selects
+  the latest earlier complete turn automatically, and other related turns are
+  available in a baseline picker
+- the first visible difference in instructions, ordered tool definitions, and
+  ordered messages or Responses input items, with baseline and current values
+  beside the measured cache result
 - finish reason, response-header / first-byte / first-output timing, the longest
   gap between stream events, and the expected versus observed terminal signal
 - capture truncation markers, including how many streamed events were omitted
@@ -78,6 +85,32 @@ Everything is local. The UI has no authentication, so the proxy binds
 `127.0.0.1` and refuses a non-loopback address unless `-allow-remote` is set.
 A loopback bind also rejects unexpected `Host` headers, which blocks a
 DNS-rebinding page from reading the inspector through the browser.
+
+## Comparing related turns
+
+The inspector compares a selected exchange with an earlier exchange for the
+same upstream, API, and model. It reads `x-opencode-session` and a small set of
+other explicit session headers. With a matching session it selects the latest
+earlier complete turn automatically. Without a session, or when no complete
+turn matches, the comparison tab lists the eligible earlier exchanges and asks
+you to select a baseline.
+
+The prompt diff is limited to the captured request structure: instructions,
+ordered `tools`, and ordered Chat `messages` or Responses `input` items. Each
+changed section names its first visible difference, shows the baseline and
+current values, and marks an append-only turn or reordered tools. The cache
+result is shown separately as current and baseline cached / input counts.
+
+A lower current cache count is a reported cache drop only when both turns
+reported cache usage and a baseline is selected. A changed prompt is a possible
+explanation, not proof; a provider can evict or reroute a request. When the
+visible inputs are identical, the drop is labeled with the cause unknown. First
+turns and turns without cache telemetry produce no cache-miss alert.
+
+`GET /api/exchanges/{id}/comparison` returns the comparison. Add
+`?baseline=<id>` to choose one of the returned candidates explicitly. The
+response contains the candidate list, selected baseline, prompt sections, and
+reported cache comparison.
 
 ## Credentials
 
@@ -146,6 +179,10 @@ overlapping representations are never added together. If input is missing and
 both DeepSeek hit/miss counts are present, input is their sum. The inspector
 shows cached / input and a percentage only when input is positive.
 
+The related-turn comparison uses the same presence rules: a missing cache count
+on either side means no drop is claimed, while an explicit zero participates in
+the comparison.
+
 ## Troubleshooting
 
 ### `Request is missing x-opencode-session`
@@ -193,6 +230,7 @@ Source layout:
 - `internal/proxy` — transparent relay and stream capture
 - `internal/capture` — in-memory and on-disk exchange store
 - `internal/openai` — usage/model/output-text extraction for both APIs
+- `internal/compare` — related-turn selection, prompt structure diff, cache drop
 - `internal/sse` — incremental server-sent event parser
 - `internal/web` — embedded inspector UI and JSON API
 

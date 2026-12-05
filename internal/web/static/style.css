@@ -376,6 +376,120 @@ button, input { font: inherit; color: inherit; }
 
 .tab-note input { accent-color: var(--accent); }
 
+.compare-notes {
+  margin: 0 0 12px;
+  padding: 8px 11px;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  color: var(--muted);
+  font: 11.5px/1.5 var(--mono);
+}
+
+.compare-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 4px 0 8px;
+}
+
+.baseline-select {
+  min-width: min(100%, 360px);
+  max-width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 8px;
+  color: var(--text);
+  font: 11.5px var(--mono);
+}
+
+.baseline-select:focus { outline: none; border-color: var(--accent); }
+
+.compare-label {
+  color: var(--faint);
+  font: 10.5px var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.compare-baseline {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  flex-wrap: wrap;
+  margin: 0 0 10px;
+  font: 11.5px var(--mono);
+}
+
+.link {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--accent);
+  cursor: pointer;
+  font: inherit;
+}
+
+.link:hover { text-decoration: underline; }
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.compare-card .compare-values {
+  padding: 8px 11px;
+  font: 11.5px/1.6 var(--mono);
+  color: var(--muted);
+}
+
+.compare-values > div + div { margin-top: 2px; }
+
+.compare-explanation {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font: 11.5px/1.55 var(--mono);
+}
+
+.compare-unchanged {
+  margin-top: 10px;
+  color: var(--muted);
+  font: 11.5px var(--mono);
+}
+
+.compare-section .chips { margin: 8px 11px 0; }
+
+.compare-detail {
+  padding: 6px 11px 0;
+  color: var(--muted);
+  font: 11.5px/1.55 var(--mono);
+}
+
+.compare-previews {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px 10px 10px;
+}
+
+.compare-preview {
+  min-width: 0;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.16);
+  overflow: hidden;
+}
+
+.compare-preview .compare-label { padding: 5px 8px 0; }
+.compare-preview .content { max-height: 28vh; padding: 5px 8px 8px; }
+
+@media (max-width: 820px) {
+  .compare-grid, .compare-previews { grid-template-columns: 1fr; }
+}
+
 .section-title {
   margin: 22px 0 8px;
   font-size: 11px;

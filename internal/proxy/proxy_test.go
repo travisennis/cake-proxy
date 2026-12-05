@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/travisennis/cake-proxy/internal/capture"
+	"github.com/travisennis/cake-proxy/internal/compare"
 	"github.com/travisennis/cake-proxy/internal/sse"
 	"github.com/travisennis/cake-proxy/internal/web"
 )
@@ -105,6 +106,34 @@ func inspectorExchange(t *testing.T, store *capture.Store, id string) capture.Ex
 		t.Fatal(err)
 	}
 	return record
+}
+
+func inspectorComparison(t *testing.T, store *capture.Store, id, baseline string) compare.Result {
+	t.Helper()
+	handler, err := web.New(store, web.Info{}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	target := server.URL + "/api/exchanges/" + url.PathEscape(id) + "/comparison"
+	if baseline != "" {
+		target += "?baseline=" + url.QueryEscape(baseline)
+	}
+	response, err := (&http.Client{Timeout: 5 * time.Second}).Get(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("comparison status = %d, body = %s", response.StatusCode, body)
+	}
+	var result compare.Result
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	return result
 }
 
 type seenRequest struct {
@@ -1497,6 +1526,112 @@ func TestStreamEventCapBoundary(t *testing.T) {
 			}
 			assertStreamTerminal(t, record, fixture)
 		})
+	}
+}
+
+func TestRelatedTurnsExposeCacheDropBeyondEventCap(t *testing.T) {
+	const session = "core-session"
+	firstBody := `{"model":"m","stream":true,"messages":[{"role":"system","content":"old instruction"},{"role":"user","content":"hi"}]}`
+	secondBody := `{"model":"m","stream":true,"messages":[{"role":"system","content":"new instruction"},{"role":"user","content":"hi"}]}`
+	firstStream := "data: {\"choices\":[{\"delta\":{\"content\":\"old\"}}]}\n\n" +
+		"data: {\"model\":\"m\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":2,\"total_tokens\":102,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n" +
+		"data: [DONE]\n\n"
+	filler := "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"
+	terminal := "data: {\"model\":\"m\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":2,\"total_tokens\":102,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n"
+	secondStream := strings.Repeat(filler, capture.MaxEvents) + terminal + "data: [DONE]\n\n"
+
+	var mu sync.Mutex
+	calls := 0
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		stream := firstStream
+		if n == 2 {
+			stream = secondStream
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if len(stream) > 1 {
+			half := len(stream) / 2
+			_, _ = io.WriteString(w, stream[:half])
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			_, _ = io.WriteString(w, stream[half:])
+		}
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	})
+	store, server := setup(t, upstream, nil)
+	client := &http.Client{Timeout: 30 * time.Second}
+
+	send := func(body, want string) (capture.Exchange, string) {
+		t.Helper()
+		request, err := http.NewRequest(http.MethodPost, server.URL+"/v1/chat/completions", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-Opencode-Session", session)
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		got, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Fatalf("downstream bytes changed: got %d bytes, want %d", len(got), len(want))
+		}
+		id := response.Header.Get("X-Cake-Proxy-Exchange")
+		return waitForRecord(t, store, id), id
+	}
+
+	first, firstID := send(firstBody, firstStream)
+	if countValue(first.Usage.CachedInputTokens) != 40 {
+		t.Fatalf("first cache = %#v", first.Usage.CachedInputTokens)
+	}
+	second, secondID := send(secondBody, secondStream)
+	if countValue(second.Usage.CachedInputTokens) != 0 || second.Usage.InputTokens == nil {
+		t.Fatalf("second usage = %#v", second.Usage)
+	}
+	if len(second.Events) != capture.MaxEvents || second.EventsOmitted != 2 || !second.EventsTruncated {
+		t.Fatalf("second events = %d, omitted = %d, truncated = %v", len(second.Events), second.EventsOmitted, second.EventsTruncated)
+	}
+	if second.TerminalEvent != "[DONE]" || second.FinishReason != "stop" {
+		t.Fatalf("second terminal = %q, finish = %q", second.TerminalEvent, second.FinishReason)
+	}
+
+	detail := inspectorExchange(t, store, secondID)
+	if detail.EventsOmitted != 2 || detail.TerminalEvent != "[DONE]" || countValue(detail.Usage.CachedInputTokens) != 0 {
+		t.Fatalf("detail = %#v", detail)
+	}
+	result := inspectorComparison(t, store, secondID, "")
+	if result.Selection != compare.SelectionSession || result.BaselineID != firstID {
+		t.Fatalf("selection = %q, baseline = %q", result.Selection, result.BaselineID)
+	}
+	if !result.Cache.Drop || result.Cache.DropTokens != 40 || !result.Cache.CauseUnknown {
+		t.Fatalf("cache = %#v", result.Cache)
+	}
+	if result.Prompt.Identical || !strings.Contains(result.Cache.Explanation, "possible explanation") {
+		t.Fatalf("prompt/cache = %#v / %#v", result.Prompt, result.Cache)
+	}
+	var instructionChanged bool
+	var instructionFirst, instructionCurrent string
+	for _, section := range result.Prompt.Sections {
+		if section.Name == "instructions" {
+			instructionChanged = section.Changed
+			instructionFirst = section.FirstDifference
+			instructionCurrent = section.CurrentPreview
+		}
+	}
+	if !instructionChanged || instructionFirst != "instructions[0]" || !strings.Contains(instructionCurrent, "new instruction") {
+		t.Fatalf("instructions changed=%v first=%q current=%q", instructionChanged, instructionFirst, instructionCurrent)
 	}
 }
 
