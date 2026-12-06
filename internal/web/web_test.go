@@ -70,6 +70,9 @@ func TestIndexAndAssets(t *testing.T) {
 	if !strings.Contains(body, "cached_input_tokens") || !strings.Contains(body, "unreported") {
 		t.Fatal("inspector does not render cache presence")
 	}
+	if !strings.Contains(body, "request_body_truncated") {
+		t.Fatal("inspector does not render request-body truncation")
+	}
 	if !strings.Contains(body, "/comparison") || !strings.Contains(body, "Visible request changes") {
 		t.Fatal("inspector does not render related-turn comparisons")
 	}

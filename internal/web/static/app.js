@@ -564,6 +564,7 @@ function detailHead(record) {
   } else if (record.events_truncated) {
     chips.push(chip('events', 'truncated', 'bad'));
   }
+  if (record.request_body_truncated) chips.push(chip('request', 'truncated', 'bad'));
   if (record.body_truncated) chips.push(chip('capture', 'truncated', 'bad'));
 
   const nodes = [

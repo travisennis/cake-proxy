@@ -34,22 +34,27 @@ type Options struct {
 	UpstreamKeyHeader string
 	UpstreamCAFile    string
 	Store             *capture.Store
-	MaxBodyBytes      int64
-	Logger            *slog.Logger
+	MaxRequestBytes   int64
+	MaxCaptureBytes   int64
+	// MaxBodyBytes is the pre-split compatibility limit. It supplies both
+	// MaxRequestBytes and MaxCaptureBytes when those are zero.
+	MaxBodyBytes int64
+	Logger       *slog.Logger
 }
 
 // Proxy is an http.Handler that forwards /v1 requests and captures them.
 type Proxy struct {
-	upstream  *url.URL
-	key       string
-	keyHeader string
-	store     *capture.Store
-	client    *http.Client
-	maxBody   int64
-	log       *slog.Logger
-	openCode  bool
-	warnOnce  sync.Once
-	now       func() time.Time
+	upstream   *url.URL
+	key        string
+	keyHeader  string
+	store      *capture.Store
+	client     *http.Client
+	maxRequest int64
+	maxCapture int64
+	log        *slog.Logger
+	openCode   bool
+	warnOnce   sync.Once
+	now        func() time.Time
 }
 
 // New validates opts and builds the relay.
@@ -89,8 +94,15 @@ func New(opts Options) (*Proxy, error) {
 	if keyHeader == "" {
 		keyHeader = "Authorization"
 	}
-	if opts.MaxBodyBytes <= 0 {
-		opts.MaxBodyBytes = 64 << 20
+	legacyMax := opts.MaxBodyBytes
+	if legacyMax <= 0 {
+		legacyMax = 64 << 20
+	}
+	if opts.MaxRequestBytes <= 0 {
+		opts.MaxRequestBytes = legacyMax
+	}
+	if opts.MaxCaptureBytes <= 0 {
+		opts.MaxCaptureBytes = legacyMax
 	}
 	logger := opts.Logger
 	if logger == nil {
@@ -121,10 +133,11 @@ func New(opts Options) (*Proxy, error) {
 				return http.ErrUseLastResponse
 			},
 		},
-		maxBody:  opts.MaxBodyBytes,
-		log:      logger,
-		openCode: isOpenCodeHost(upstream.Hostname()),
-		now:      time.Now,
+		maxRequest: opts.MaxRequestBytes,
+		maxCapture: opts.MaxCaptureBytes,
+		log:        logger,
+		openCode:   isOpenCodeHost(upstream.Hostname()),
+		now:        time.Now,
 	}, nil
 }
 
@@ -163,38 +176,60 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := readRequestBody(w, r, p.maxBody)
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			http.Error(w, fmt.Sprintf("cake-proxy: request body exceeds %d bytes", p.maxBody), http.StatusRequestEntityTooLarge)
-			return
-		}
-		http.Error(w, "cake-proxy: read request body: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-
 	target := *p.upstream
 	target.Path = target.Path + suffix
 	target.RawQuery = r.URL.RawQuery
 
 	api := apiForPath(suffix)
-	model, requestedStream := openai.ProbeRequest(body)
 	recordQuery := redactQuery(r.URL.RawQuery)
 	recordTarget := target
 	recordTarget.User = nil
 	recordTarget.RawQuery = recordQuery
 
+	body, err := readRequestBody(w, r, p.maxRequest)
+	if err != nil {
+		status := http.StatusBadRequest
+		message := "read request body: " + err.Error()
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			status = http.StatusRequestEntityTooLarge
+			message = fmt.Sprintf("request body exceeds %d bytes", p.maxRequest)
+		}
+		exchangeID := p.store.Begin(capture.Meta{
+			Method:         r.Method,
+			Path:           r.URL.Path,
+			Query:          recordQuery,
+			UpstreamURL:    recordTarget.String(),
+			API:            api,
+			RequestHeaders: capture.RedactHeaders(r.Header, p.keyHeader),
+		})
+		w.Header().Set("X-Cake-Proxy-Exchange", exchangeID)
+		p.finishError(exchangeID, status, message)
+		http.Error(w, "cake-proxy: "+message, status)
+		return
+	}
+
+	model, requestedStream := openai.ProbeRequest(body)
+	capturedBody := body
+	requestBodyTruncated := false
+	if int64(len(capturedBody)) > p.maxCapture {
+		// Copy the prefix so the record cannot retain the full admission-sized
+		// backing array after the upstream request finishes.
+		capturedBody = append([]byte(nil), body[:p.maxCapture]...)
+		requestBodyTruncated = true
+	}
+
 	exchangeID := p.store.Begin(capture.Meta{
-		Method:         r.Method,
-		Path:           r.URL.Path,
-		Query:          recordQuery,
-		UpstreamURL:    recordTarget.String(),
-		API:            api,
-		Model:          model,
-		Stream:         requestedStream,
-		RequestHeaders: capture.RedactHeaders(r.Header, p.keyHeader),
-		RequestBody:    capture.FromBytes(body),
+		Method:               r.Method,
+		Path:                 r.URL.Path,
+		Query:                recordQuery,
+		UpstreamURL:          recordTarget.String(),
+		API:                  api,
+		Model:                model,
+		Stream:               requestedStream,
+		RequestHeaders:       capture.RedactHeaders(r.Header, p.keyHeader),
+		RequestBody:          capture.FromBytes(capturedBody),
+		RequestBodyTruncated: requestBodyTruncated,
 	})
 	w.Header().Set("X-Cake-Proxy-Exchange", exchangeID)
 
@@ -465,7 +500,7 @@ func (p *Proxy) relay(w http.ResponseWriter, reader io.Reader, isSSE bool, id, a
 		if n > 0 {
 			chunk := buffer[:n]
 			if !result.truncated {
-				remaining := p.maxBody - int64(captured.Len())
+				remaining := p.maxCapture - int64(captured.Len())
 				if remaining <= 0 {
 					result.truncated = true
 				} else {

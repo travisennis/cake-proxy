@@ -54,7 +54,9 @@ func run(args []string) int {
 	keyHeader := flags.String("upstream-key-header", "Authorization", "header that carries the upstream credential")
 	dataDir := flags.String("data-dir", envOr("CAKE_PROXY_DATA_DIR", defaultDataDir()), "capture store directory; empty keeps records in memory")
 	keep := flags.Int("keep", 200, "number of finished exchanges to retain (0 keeps all)")
-	maxBodyMB := flags.Int64("max-body-mb", 64, "largest request or captured response body, in MiB")
+	maxBodyMB := flags.Int64("max-body-mb", 64, "compatibility default for request admission and body capture, in MiB")
+	maxRequestMB := flags.Int64("max-request-mb", 0, "largest request body accepted, in MiB; 0 uses -max-body-mb")
+	maxCaptureMB := flags.Int64("max-capture-mb", 0, "largest request or response body retained, in MiB; 0 uses -max-body-mb")
 	allowRemote := flags.Bool("allow-remote", false, "allow binding a non-loopback address (the UI has no authentication)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -72,8 +74,9 @@ func run(args []string) int {
 		usage(os.Stderr)
 		return 2
 	}
-	if *maxBodyMB <= 0 {
-		fmt.Fprintln(os.Stderr, "cake-proxy: -max-body-mb must be positive")
+	maxRequestBytes, maxCaptureBytes, err := resolveLimits(*maxBodyMB, *maxRequestMB, *maxCaptureMB)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cake-proxy:", err)
 		return 2
 	}
 	if *keep < 0 {
@@ -114,7 +117,8 @@ func run(args []string) int {
 		UpstreamKeyHeader: *keyHeader,
 		UpstreamCAFile:    *upstreamCAFile,
 		Store:             store,
-		MaxBodyBytes:      *maxBodyMB << 20,
+		MaxRequestBytes:   maxRequestBytes,
+		MaxCaptureBytes:   maxCaptureBytes,
 		Logger:            logger,
 	})
 	if err != nil {
@@ -175,6 +179,29 @@ func run(args []string) int {
 		_ = server.Shutdown(shutdownCtx)
 	}
 	return 0
+}
+
+// resolveLimits maps the compatibility -max-body-mb flag and the independent
+// request and capture flags onto byte limits. A zero independent flag inherits
+// the compatibility value, so an existing invocation rejects and captures at
+// the same size it did before the split.
+func resolveLimits(bodyMB, requestMB, captureMB int64) (int64, int64, error) {
+	if bodyMB <= 0 {
+		return 0, 0, errors.New("-max-body-mb must be positive")
+	}
+	if requestMB < 0 {
+		return 0, 0, errors.New("-max-request-mb must be zero or positive")
+	}
+	if captureMB < 0 {
+		return 0, 0, errors.New("-max-capture-mb must be zero or positive")
+	}
+	if requestMB == 0 {
+		requestMB = bodyMB
+	}
+	if captureMB == 0 {
+		captureMB = bodyMB
+	}
+	return requestMB << 20, captureMB << 20, nil
 }
 
 func checkListen(listen string, allowRemote bool) error {
@@ -338,8 +365,20 @@ Flags:
   -data-dir <path>             capture store (default $CAKE_PROXY_DATA_DIR or
                                ~/.local/share/cake-proxy; empty is memory-only)
   -keep <n>                    finished exchanges to retain (default 200; 0 keeps all)
-  -max-body-mb <n>             body capture limit in MiB (default 64)
+  -max-body-mb <n>             compatibility default for both limits (default 64)
+  -max-request-mb <n>          largest request accepted, in MiB (0 uses -max-body-mb)
+  -max-capture-mb <n>          largest request or response body retained, in MiB
+                               (0 uses -max-body-mb)
   -allow-remote                allow a non-loopback bind (no UI authentication)
+
+The request admission limit is checked while reading the client body. A
+request over it is rejected locally with 413 and never reaches the upstream;
+the rejection is still recorded and its exchange id is returned. The capture
+limit only bounds what is stored: a request within admission is forwarded
+intact even when only a prefix is retained, and the record is marked request
+truncated. -max-body-mb remains shorthand for both limits, so existing
+invocations keep the same rejection and capture behavior. Response body
+capture also stops at the capture limit.
 
 The client credential is forwarded unless -upstream-key-env is set. The real
 credential is never written to the capture store; credential headers, including

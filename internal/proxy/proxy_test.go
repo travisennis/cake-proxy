@@ -410,13 +410,59 @@ func TestUpstreamErrorPassesThrough(t *testing.T) {
 	}
 }
 
-func TestRequestTooLarge(t *testing.T) {
+func TestRequestOverCaptureLimitForwardedIntact(t *testing.T) {
+	body := `{"model":"m","input":"` + strings.Repeat("x", 128) + `"}`
+	var received []byte
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	store, server := setup(t, upstream, func(options *Options) {
+		options.MaxRequestBytes = 1 << 20
+		options.MaxCaptureBytes = 64
+	})
+
+	response, err := (&http.Client{Timeout: 5 * time.Second}).Post(
+		server.URL+"/v1/chat/completions",
+		"application/json",
+		strings.NewReader(body),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", response.StatusCode)
+	}
+	if string(received) != body {
+		t.Fatalf("upstream body = %q, want %q", received, body)
+	}
+
+	record := waitForRecord(t, store, response.Header.Get("X-Cake-Proxy-Exchange"))
+	if !record.RequestBodyTruncated {
+		t.Fatal("request body truncation was not recorded")
+	}
+	if record.RequestBody.Text != body[:64] {
+		t.Fatalf("captured request prefix = %q", record.RequestBody.Text)
+	}
+	if record.BodyTruncated {
+		t.Fatal("response body was marked truncated below its capture limit")
+	}
+	detail := inspectorDetail(t, store, record.ID)
+	if !strings.Contains(detail, `"request_body_truncated":true`) {
+		t.Fatalf("inspector detail missing request truncation: %s", detail)
+	}
+}
+
+func TestRequestOverAdmissionLimitRecordedAndRejected(t *testing.T) {
 	var called atomic.Bool
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called.Store(true)
 	})
 	store, server := setup(t, upstream, func(options *Options) {
-		options.MaxBodyBytes = 64
+		options.MaxRequestBytes = 64
+		options.MaxCaptureBytes = 1 << 20
 	})
 
 	response, err := (&http.Client{Timeout: 5 * time.Second}).Post(
@@ -434,8 +480,26 @@ func TestRequestTooLarge(t *testing.T) {
 	if called.Load() {
 		t.Fatal("oversized request reached the upstream")
 	}
-	if store.Count() != 0 {
-		t.Fatalf("oversized request was recorded: %d", store.Count())
+	id := response.Header.Get("X-Cake-Proxy-Exchange")
+	if id == "" {
+		t.Fatal("rejection did not return an exchange id")
+	}
+	record, ok := store.Get(id)
+	if !ok || record.State != capture.StateError || record.Status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("rejected record = %#v, %v", record, ok)
+	}
+	if !strings.Contains(record.Error, "exceeds 64 bytes") {
+		t.Fatalf("rejection error = %q", record.Error)
+	}
+	if !record.RequestBody.IsZero() || record.RequestBodyTruncated {
+		t.Fatalf("rejected body = %#v, truncated = %v", record.RequestBody, record.RequestBodyTruncated)
+	}
+	if store.Count() != 1 {
+		t.Fatalf("store count = %d, want 1", store.Count())
+	}
+	detail := inspectorDetail(t, store, id)
+	if !strings.Contains(detail, `"status":413`) || !strings.Contains(detail, `"state":"error"`) {
+		t.Fatalf("inspector detail missing local rejection: %s", detail)
 	}
 }
 

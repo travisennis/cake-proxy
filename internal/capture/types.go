@@ -82,14 +82,15 @@ type Exchange struct {
 	Status      int       `json:"status,omitempty"`
 	Stream      bool      `json:"stream"`
 
-	RequestHeaders  map[string][]string `json:"request_headers,omitempty"`
-	RequestBody     Body                `json:"request_body,omitzero"`
-	ResponseHeaders map[string][]string `json:"response_headers,omitempty"`
-	ResponseBody    Body                `json:"response_body,omitzero"`
-	Events          []Event             `json:"events,omitempty"`
-	EventsTruncated bool                `json:"events_truncated,omitempty"`
-	EventsOmitted   int                 `json:"events_omitted,omitempty"`
-	BodyTruncated   bool                `json:"body_truncated,omitempty"`
+	RequestHeaders       map[string][]string `json:"request_headers,omitempty"`
+	RequestBody          Body                `json:"request_body,omitzero"`
+	ResponseHeaders      map[string][]string `json:"response_headers,omitempty"`
+	ResponseBody         Body                `json:"response_body,omitzero"`
+	Events               []Event             `json:"events,omitempty"`
+	EventsTruncated      bool                `json:"events_truncated,omitempty"`
+	EventsOmitted        int                 `json:"events_omitted,omitempty"`
+	BodyTruncated        bool                `json:"body_truncated,omitempty"`
+	RequestBodyTruncated bool                `json:"request_body_truncated,omitempty"`
 
 	Model        string `json:"model,omitempty"`
 	FinishReason string `json:"finish_reason,omitempty"`
@@ -150,15 +151,16 @@ type Live struct {
 
 // Meta is the information known before the upstream request is sent.
 type Meta struct {
-	Method         string
-	Path           string
-	Query          string
-	UpstreamURL    string
-	API            string
-	Model          string
-	Stream         bool
-	RequestHeaders map[string][]string
-	RequestBody    Body
+	Method               string
+	Path                 string
+	Query                string
+	UpstreamURL          string
+	API                  string
+	Model                string
+	Stream               bool
+	RequestHeaders       map[string][]string
+	RequestBody          Body
+	RequestBodyTruncated bool
 }
 
 // Finish is the information known when the exchange ends.

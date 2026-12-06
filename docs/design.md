@@ -15,9 +15,15 @@ tools, transform prompts, or retry requests.
 1. `ServeHTTP` accepts `/v1/...`, `/chat/completions`, or `/responses`. The UI
    and its API live on the same listener but under other paths.
 2. The `/v1` mount is stripped to build the upstream path; the query string is
-   preserved. The request body is read once under `-max-body-mb`.
-3. A record is created in `in_flight` state, and its id is returned to the
-   client in `X-Cake-Proxy-Exchange` even when the upstream later fails.
+   preserved. The request body is read once under the admission limit
+   (`-max-request-mb`, defaulting to `-max-body-mb`). A body over that limit
+   creates a local error exchange, returns 413 with
+   `X-Cake-Proxy-Exchange`, and never calls the upstream.
+3. A body within admission is forwarded intact, but only the first
+   `-max-capture-mb` bytes (defaulting to `-max-body-mb`) are stored. The
+   exchange is created in `in_flight` state with redacted headers, and its id
+   is returned to the client in `X-Cake-Proxy-Exchange` even when the upstream
+   later fails. A truncated request body is marked in the record.
 4. Provider headers such as `x-opencode-session` are ordinary end-to-end
    headers and pass through untouched. If the upstream host is `opencode.ai`
    and the header is absent, the relay logs one hint that cake must set
@@ -189,7 +195,8 @@ top-level fields:
 | `request_headers`, `response_headers` | redacted header maps |
 | `request_body`, `response_body` | `{json}` when the payload is JSON, else `{text}` |
 | `events` | parsed stream events, `{name,data}` each |
-| `events_truncated`, `body_truncated` | capture caps hit |
+| `events_truncated`, `body_truncated` | event or response-body capture caps hit |
+| `request_body_truncated` | the request was forwarded intact but only its capture prefix was retained |
 | `events_omitted` | streamed events or frames dropped by the capture caps |
 | `usage` | optional provider counts; a reported zero is kept and an omitted count is absent |
 | `model`, `finish_reason`, `output_text` | best-effort summary |
@@ -226,9 +233,18 @@ In-flight records are never pruned. A record left `in_flight` by a crash is
 loaded as `interrupted` and kept until retention removes it.
 
 Event capture stops at 20,000 events, 32 MiB of retained event payload, or a
-1 MiB single frame; body capture stops at `-max-body-mb`. Omitted events are
-counted, and every cap is marked in the record. Relaying never stops at those
-caps.
+1 MiB single frame. Body capture stops at `-max-capture-mb`. Omitted events
+are counted, and every cap is marked in the record. Relaying never stops at
+those caps.
+
+Request admission is separate: `-max-request-mb` bounds the body read from the
+client. A request over admission is rejected locally with 413 before any
+upstream request is made, but the rejected exchange is still recorded and its
+ID is returned. A request within admission but above the capture limit is
+forwarded byte for byte; its stored request body is the capture prefix and
+`request_body_truncated` is true. `-max-body-mb` supplies both limits when the
+independent flags are unset, so existing invocations retain their rejection
+and capture behavior. Response body capture always uses the capture limit.
 
 ## UI
 
@@ -283,12 +299,14 @@ authentication, so it is only appropriate on a trusted network.
   second stream exceeds the event cap and still reports terminal usage and a
   changed first instruction, tool-delta timing, terminal
   detection, ordinary JSON and JSON errors, client cancellation, error
-  pass-through, oversize rejection, redirect pass-through, query redaction,
-  malformed-query omission, transport-error URL redaction, the configured
-  credential header, the stream event cap boundary, an omitted oversized
-  frame followed by a terminal event, private-CA trust, default rejection of
-  a self-signed upstream, hostname mismatch, unrelated-root rejection, and
-  invalid CA-file startup errors.
+  pass-through, independent request admission and capture limits, local 413
+  recording without an upstream call, intact forwarding with a truncated
+  request capture, redirect pass-through, query redaction, malformed-query
+  omission, transport-error URL redaction, the configured credential header,
+  the stream event cap boundary, an omitted oversized frame followed by a
+  terminal event, private-CA trust, default rejection of a self-signed
+  upstream, hostname mismatch, unrelated-root rejection, and invalid CA-file
+  startup errors.
 - `internal/web`: index/assets, config, list/detail, incremental live events
   (initial, suffix, repeated, past-end, invalid, missing, and completion after
   omission), comparison selection and cache evidence, clear, 404.

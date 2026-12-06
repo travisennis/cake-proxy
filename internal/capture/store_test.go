@@ -85,6 +85,18 @@ func TestStoreLifecycle(t *testing.T) {
 	}
 }
 
+func TestStoreRequestTruncation(t *testing.T) {
+	store := testStore(t, "", 10)
+	id := store.Begin(Meta{
+		RequestBody:          FromBytes([]byte(`{"partial":`)),
+		RequestBodyTruncated: true,
+	})
+	record, ok := store.Get(id)
+	if !ok || !record.RequestBodyTruncated {
+		t.Fatalf("record = %#v, %v", record, ok)
+	}
+}
+
 func TestStoreBoundsEvents(t *testing.T) {
 	store := testStore(t, "", 10)
 	id := beginTestExchange(store, "m")

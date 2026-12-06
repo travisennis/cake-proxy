@@ -75,19 +75,20 @@ func (s *Store) Begin(meta Meta) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.records[id] = &Exchange{
-		ID:             id,
-		StartedAt:      now,
-		State:          StateInFlight,
-		Method:         meta.Method,
-		Path:           meta.Path,
-		Query:          meta.Query,
-		UpstreamURL:    meta.UpstreamURL,
-		API:            meta.API,
-		Status:         0,
-		Stream:         meta.Stream,
-		RequestHeaders: meta.RequestHeaders,
-		RequestBody:    meta.RequestBody,
-		Model:          meta.Model,
+		ID:                   id,
+		StartedAt:            now,
+		State:                StateInFlight,
+		Method:               meta.Method,
+		Path:                 meta.Path,
+		Query:                meta.Query,
+		UpstreamURL:          meta.UpstreamURL,
+		API:                  meta.API,
+		Status:               0,
+		Stream:               meta.Stream,
+		RequestHeaders:       meta.RequestHeaders,
+		RequestBody:          meta.RequestBody,
+		RequestBodyTruncated: meta.RequestBodyTruncated,
+		Model:                meta.Model,
 	}
 	s.order = append(s.order, id)
 	return id

@@ -39,7 +39,7 @@ For `install.sh` or a verified archive, see the shared [install and verification
 - One row per request, newest first, with status, API, model, usage, cache share, and duration; in-flight rows update as the provider streams.
 - A live exchange fetches its prompt once and then follows only new retained event batches; expanding an event or scrolling does not reset when the next batch arrives.
 - Request messages and tool calls, the assembled response, raw bodies, streamed events, and headers with credentials redacted.
-- Finish reason, response-header / first-byte / first-output timing, longest stream gap, the expected versus observed terminal signal, and capture truncation markers; the final model, usage, and finish reason stay visible.
+- Finish reason, response-header / first-byte / first-output timing, longest stream gap, the expected versus observed terminal signal, and separate request/response truncation markers; the final model, usage, and finish reason stay visible.
 - A comparison tab for the selected exchange: same upstream, API, and model; automatic baseline for a matching session header; first prompt difference; cache evidence separate from cause.
 
 Comparison is read-time only. Full behavior: [`docs/design.md`](docs/design.md#comparing-related-turns).
@@ -68,7 +68,7 @@ detail: [`docs/design.md`](docs/design.md#request-flow).
 
 ## Storage
 
-Finished exchanges are one JSON file each under
+Exchanges are one JSON file each under
 `~/.local/share/cake-proxy/exchanges/`; `$CAKE_PROXY_DATA_DIR` or `-data-dir`
 overrides the root. The default keeps the newest 200; `-keep 0` keeps all, and
 `-data-dir ""` is memory-only. Files are mode `0600` inside a `0700` directory.
@@ -76,6 +76,13 @@ Event capture is bounded at 20,000 events, 32 MiB of event payload, and 1 MiB
 per event; every omission is counted. The live inspector reads events after a
 cursor; the full record remains available at `/api/exchanges/{id}`. Full schema,
 caps, and cache presence rules: [`docs/design.md`](docs/design.md#record-schema).
+
+Request admission and body capture are independent. `-max-request-mb` rejects
+a body over the admission limit locally with 413; the rejected exchange is
+still recorded and its ID is returned, and the upstream is never called.
+`-max-capture-mb` only bounds retained request and response bytes: a request
+within admission reaches the upstream intact even when its stored prefix is
+truncated. `-max-body-mb` is the compatibility default for both.
 
 ## Troubleshooting
 

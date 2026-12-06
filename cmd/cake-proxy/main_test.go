@@ -39,6 +39,37 @@ func TestRunRejectsMissingUpstreamCA(t *testing.T) {
 	}
 }
 
+func TestResolveLimits(t *testing.T) {
+	cases := []struct {
+		body, request, capture int64
+		wantRequest            int64
+		wantCapture            int64
+	}{
+		{body: 64, wantRequest: 64 << 20, wantCapture: 64 << 20},
+		{body: 10, request: 20, wantRequest: 20 << 20, wantCapture: 10 << 20},
+		{body: 10, capture: 5, wantRequest: 10 << 20, wantCapture: 5 << 20},
+		{body: 1, request: 2, capture: 3, wantRequest: 2 << 20, wantCapture: 3 << 20},
+	}
+	for _, tc := range cases {
+		request, capture, err := resolveLimits(tc.body, tc.request, tc.capture)
+		if err != nil {
+			t.Fatalf("resolveLimits(%d, %d, %d): %v", tc.body, tc.request, tc.capture, err)
+		}
+		if request != tc.wantRequest || capture != tc.wantCapture {
+			t.Errorf("resolveLimits(%d, %d, %d) = %d, %d; want %d, %d", tc.body, tc.request, tc.capture, request, capture, tc.wantRequest, tc.wantCapture)
+		}
+	}
+	for _, tc := range []struct{ body, request, capture int64 }{
+		{body: 0},
+		{body: 1, request: -1},
+		{body: 1, capture: -1},
+	} {
+		if _, _, err := resolveLimits(tc.body, tc.request, tc.capture); err == nil {
+			t.Errorf("resolveLimits(%d, %d, %d) accepted invalid limits", tc.body, tc.request, tc.capture)
+		}
+	}
+}
+
 func TestUsageMentionsUpstreamCAFile(t *testing.T) {
 	var out bytes.Buffer
 	usage(&out)
@@ -46,6 +77,10 @@ func TestUsageMentionsUpstreamCAFile(t *testing.T) {
 		"-upstream-ca-file <pem>",
 		"chain and hostname checks stay on",
 		"rejects the flag",
+		"-max-request-mb <n>",
+		"-max-capture-mb <n>",
+		"never reaches the upstream",
+		"record is marked request",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("usage missing %q:\n%s", want, out.String())
