@@ -22,8 +22,9 @@ const (
 	StateInterrupted = "interrupted"
 )
 
-// Store keeps exchanges in memory and, when dir is non-empty, persists each
-// finished exchange as one JSON file under dir/exchanges.
+// Store keeps exchanges in memory and, when dir is non-empty, writes a start
+// record under dir/exchanges when an exchange begins and atomically replaces
+// it with the finished exchange.
 type Store struct {
 	mu      sync.Mutex
 	dir     string
@@ -67,14 +68,15 @@ func (s *Store) Count() int {
 	return len(s.order)
 }
 
-// Begin creates an in-flight exchange and returns its ID.
+// Begin creates an in-flight exchange, writes its start record when the store
+// is disk-backed, and returns its ID.
 func (s *Store) Begin(meta Meta) string {
 	now := time.Now().UTC()
 	id := newID(now)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.records[id] = &Exchange{
+	record := &Exchange{
 		ID:                   id,
 		StartedAt:            now,
 		State:                StateInFlight,
@@ -90,7 +92,13 @@ func (s *Store) Begin(meta Meta) string {
 		RequestBodyTruncated: meta.RequestBodyTruncated,
 		Model:                meta.Model,
 	}
+	s.records[id] = record
 	s.order = append(s.order, id)
+	if path := s.pathFor(id); path != "" {
+		if err := writeRecord(path, record); err != nil {
+			s.log.Warn("persist exchange start", "id", id, "error", err)
+		}
+	}
 	return id
 }
 
@@ -165,9 +173,9 @@ func (s *Store) OmitEvents(id string, n int) {
 // Finish records the outcome and persists the exchange.
 func (s *Store) Finish(id string, fin Finish) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	record, ok := s.records[id]
 	if !ok {
-		s.mu.Unlock()
 		return
 	}
 	state := fin.State
@@ -196,13 +204,10 @@ func (s *Store) Finish(id string, fin Finish) {
 		record.Model = fin.Model
 	}
 
-	snapshot := record.clone()
 	path := s.pathFor(id)
 	pruned := s.pruneLocked()
-	s.mu.Unlock()
-
 	if path != "" {
-		if err := writeRecord(path, &snapshot); err != nil {
+		if err := writeRecord(path, record); err != nil {
 			s.log.Warn("persist exchange", "id", id, "error", err)
 		}
 	}
@@ -301,15 +306,13 @@ func (s *Store) Get(id string) (Exchange, bool) {
 // Clear removes every exchange from memory and disk.
 func (s *Store) Clear() error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.records = make(map[string]*Exchange)
 	s.order = nil
-	dir := s.exchangesDir()
-	persisted := s.dir != ""
-	s.mu.Unlock()
-
-	if !persisted {
+	if s.dir == "" {
 		return nil
 	}
+	dir := s.exchangesDir()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {

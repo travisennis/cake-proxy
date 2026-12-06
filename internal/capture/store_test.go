@@ -1,7 +1,6 @@
 package capture
 
 import (
-	"encoding/json"
 	"log/slog"
 	"net/http"
 	"os"
@@ -372,8 +371,15 @@ func TestStorePersistsAndReloads(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("file mode = %v", info.Mode().Perm())
 	}
+	entries, err := os.ReadDir(filepath.Join(dir, "exchanges"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("finished exchange files = %v, %v", entries, err)
+	}
 
 	reloaded := testStore(t, dir, 10)
+	if got := reloaded.Count(); got != 1 {
+		t.Fatalf("reloaded count = %d", got)
+	}
 	record, ok := reloaded.Get(id)
 	if !ok || record.State != StateComplete || record.OutputText != "hello" {
 		t.Fatalf("reloaded = %#v, %v", record, ok)
@@ -383,21 +389,115 @@ func TestStorePersistsAndReloads(t *testing.T) {
 	}
 }
 
-func TestStoreMarksAbandonedInFlightRecordInterrupted(t *testing.T) {
+func TestStorePersistsStartRecord(t *testing.T) {
 	dir := t.TempDir()
 	store := testStore(t, dir, 10)
 	id := beginTestExchange(store, "m")
-	// Simulate a crash by writing the in-flight record the way Finish would.
-	record, _ := store.Get(id)
-	data, _ := json.Marshal(record)
-	if err := os.WriteFile(filepath.Join(dir, "exchanges", id+".json"), data, 0o600); err != nil {
+
+	dirInfo, err := os.Stat(filepath.Join(dir, "exchanges"))
+	if err != nil {
 		t.Fatal(err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("directory mode = %v", dirInfo.Mode().Perm())
+	}
+	path := filepath.Join(dir, "exchanges", id+".json")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("start file mode = %v", info.Mode().Perm())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"state":"in_flight"`) {
+		t.Fatalf("start record = %s", data)
 	}
 
 	reloaded := testStore(t, dir, 10)
 	record, ok := reloaded.Get(id)
 	if !ok || record.State != StateInterrupted {
 		t.Fatalf("reloaded = %#v, %v", record, ok)
+	}
+}
+
+func TestStoreReplacesStartRecordOnFinish(t *testing.T) {
+	dir := t.TempDir()
+	store := testStore(t, dir, 10)
+	id := beginTestExchange(store, "m")
+	path := filepath.Join(dir, "exchanges", id+".json")
+
+	finishTestExchange(store, id, "hello")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"state":"complete"`) {
+		t.Fatalf("finished record = %s", data)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "exchanges"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("finished exchange files = %v, %v", entries, err)
+	}
+}
+
+func TestStoreClearDuringRequest(t *testing.T) {
+	dir := t.TempDir()
+	store := testStore(t, dir, 10)
+	id := beginTestExchange(store, "m")
+	path := filepath.Join(dir, "exchanges", id+".json")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("start record missing before clear: %v", err)
+	}
+
+	if err := store.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	store.Finish(id, Finish{State: StateCanceled})
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("cleared start record was recreated: %v", err)
+	}
+	if store.Count() != 0 {
+		t.Fatalf("count after clear = %d", store.Count())
+	}
+}
+
+func TestStoreRetentionIncludesInterrupted(t *testing.T) {
+	dir := t.TempDir()
+	store := testStore(t, dir, 1)
+	finished := beginTestExchange(store, "finished")
+	finishTestExchange(store, finished, "x")
+	time.Sleep(2 * time.Millisecond)
+	interrupted := beginTestExchange(store, "interrupted")
+
+	reloaded := testStore(t, dir, 1)
+	if got := reloaded.Count(); got != 1 {
+		t.Fatalf("reloaded count = %d, want 1", got)
+	}
+	if _, ok := reloaded.Get(finished); ok {
+		t.Fatal("older finished record was not pruned")
+	}
+	record, ok := reloaded.Get(interrupted)
+	if !ok || record.State != StateInterrupted {
+		t.Fatalf("interrupted record = %#v, %v", record, ok)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "exchanges", finished+".json")); !os.IsNotExist(err) {
+		t.Fatalf("pruned file still exists: %v", err)
+	}
+}
+
+func TestStoreMemoryOnly(t *testing.T) {
+	store := testStore(t, "", 10)
+	id := beginTestExchange(store, "m")
+	finishTestExchange(store, id, "hello")
+	if store.Dir() != "" {
+		t.Fatalf("memory store dir = %q", store.Dir())
+	}
+	if store.Count() != 1 {
+		t.Fatalf("memory store count = %d", store.Count())
 	}
 }
 

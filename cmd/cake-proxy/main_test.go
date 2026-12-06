@@ -81,6 +81,7 @@ func TestUsageMentionsUpstreamCAFile(t *testing.T) {
 		"-max-capture-mb <n>",
 		"never reaches the upstream",
 		"record is marked request",
+		"start record visible as interrupted",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("usage missing %q:\n%s", want, out.String())

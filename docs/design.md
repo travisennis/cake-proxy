@@ -23,7 +23,8 @@ tools, transform prompts, or retry requests.
    `-max-capture-mb` bytes (defaulting to `-max-body-mb`) are stored. The
    exchange is created in `in_flight` state with redacted headers, and its id
    is returned to the client in `X-Cake-Proxy-Exchange` even when the upstream
-   later fails. A truncated request body is marked in the record.
+   later fails. A truncated request body is marked in the record. For a
+   disk-backed store, `Begin` writes this state as a start record immediately.
 4. Provider headers such as `x-opencode-session` are ordinary end-to-end
    headers and pass through untouched. If the upstream host is `opencode.ai`
    and the header is absent, the relay logs one hint that cake must set
@@ -179,8 +180,10 @@ telemetry produces no drop.
 
 ## Record schema
 
-One JSON file per finished exchange at `<data-dir>/exchanges/<id>.json`. The
-top-level fields:
+One JSON file per exchange at `<data-dir>/exchanges/<id>.json`. A disk-backed
+store writes a redacted start record when the exchange begins and atomically
+replaces it with the finished record; an `in_flight` file left by a crash is
+loaded as `interrupted`. The top-level fields:
 
 | Field | Meaning |
 | --- | --- |
@@ -229,8 +232,10 @@ The default data root is `$XDG_DATA_HOME/cake-proxy`, else
 
 Files are written atomically with mode `0600` into a `0700` directory. The
 newest `-keep` finished exchanges are retained (`0` keeps all, default 200).
-In-flight records are never pruned. A record left `in_flight` by a crash is
-loaded as `interrupted` and kept until retention removes it.
+In-flight start records are never pruned. A start record left `in_flight` by a
+crash is loaded as `interrupted` and kept until retention removes it. A clear
+removes the in-memory and on-disk records; a request that finishes after a
+clear does not recreate its record.
 
 Event capture stops at 20,000 events, 32 MiB of retained event payload, or a
 1 MiB single frame. Body capture stops at `-max-capture-mb`. Omitted events
@@ -288,10 +293,11 @@ authentication, so it is only appropriate on a trusted network.
 - `internal/compare`: session-aware baseline selection, upstream/API/model
   filtering, changed instructions, reordered tools, append-only turns,
   incomplete request evidence, and cache drops with unknown or possible causes.
-- `internal/capture`: lifecycle, persistence, interrupted records, retention,
-  redaction, omitted-event counts, live response/timing fields, cursor-clamped
-  projections, completion at the event cap, and cache presence through a reload
-  including legacy records.
+- `internal/capture`: lifecycle, start-record persistence and atomic
+  replacement, interrupted recovery, retained interrupted records, clear during
+  a request, memory-only mode, permissions, redaction, omitted-event counts,
+  live response/timing fields, cursor-clamped projections, completion at the
+  event cap, and cache presence through a reload including legacy records.
 - `internal/proxy`: path mapping, header and credential handling, verbatim
   relay, incremental SSE delivery (the test blocks the upstream until the
   client has read the first event), early recognition of a mislabeled stream

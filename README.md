@@ -72,8 +72,11 @@ Exchanges are one JSON file each under
 `~/.local/share/cake-proxy/exchanges/`; `$CAKE_PROXY_DATA_DIR` or `-data-dir`
 overrides the root. The default keeps the newest 200; `-keep 0` keeps all, and
 `-data-dir ""` is memory-only. Files are mode `0600` inside a `0700` directory.
-Event capture is bounded at 20,000 events, 32 MiB of event payload, and 1 MiB
-per event; every omission is counted. The live inspector reads events after a
+A disk-backed store writes a redacted start record when an exchange begins and
+atomically replaces it on completion; a crash leaves it visible as
+`interrupted` after restart. Event capture is bounded at 20,000 events, 32 MiB
+of event payload, and 1 MiB per event; every omission is counted. The live
+inspector reads events after a
 cursor; the full record remains available at `/api/exchanges/{id}`. Full schema,
 caps, and cache presence rules: [`docs/design.md`](docs/design.md#record-schema).
 

@@ -380,6 +380,10 @@ truncated. -max-body-mb remains shorthand for both limits, so existing
 invocations keep the same rejection and capture behavior. Response body
 capture also stops at the capture limit.
 
+A disk-backed store writes a redacted start record as soon as an exchange
+begins and atomically replaces it when the exchange finishes. A crash leaves
+the start record visible as interrupted after restart.
+
 The client credential is forwarded unless -upstream-key-env is set. The real
 credential is never written to the capture store; credential headers, including
 the configured -upstream-key-header, are redacted. An unparseable query is
