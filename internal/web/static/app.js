@@ -709,7 +709,7 @@ function compareTab(record) {
   }
   nodes.push(baselineControl(comparison));
   nodes.push(cacheComparison(comparison.cache || {}));
-  if (comparison.baseline_id) nodes.push(promptComparison(comparison.prompt || {}));
+  if (comparison.baseline_id) nodes.push(...promptComparison(comparison.prompt || {}));
   return nodes;
 }
 
