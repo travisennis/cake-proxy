@@ -204,6 +204,63 @@ eviction, and provider rerouting all leave the cause unknown. An automatic
 drop requires a complete same-session baseline; no baseline or missing cache
 telemetry produces no drop.
 
+## Explaining a cache miss
+
+`cake-proxy explain <id-or-path>` is a read-only CLI consumer of the capture
+store and `internal/compare`. It prints the same related-turn comparison as the
+inspector, a token estimate for the unchanged prefix, and best-effort
+compaction metadata from a Cake session transcript.
+
+- **Targets and baselines.** An exchange id reads
+  `<data-dir>/exchanges/<id>.json` through the normal data-dir chain; an empty
+  data dir (memory-only) is an error. A record path (absolute, containing a
+  path separator, or ending in `.json`) reads that file and resolves baselines
+  from its parent directory; combining a path target with `-data-dir` is an
+  error. The candidate directory is `<data-dir>/exchanges` for an id or the
+  record's parent for a path. `-baseline <id>` resolves
+  `<candidate-dir>/<id>.json` and must be eligible under `compare.Build`.
+  Without `-baseline`, selection follows `compare.Build` exactly: the latest
+  earlier complete exchange from the same explicit session header, or no
+  baseline when no session header matches. The CLI never guesses or prompts.
+- **Read-only.** `internal/capture` exposes read-only record loaders that share
+  decoding with the store but never create directories, prune beyond `keep`, or
+  write. `explain` never starts the server, binds a listener, or uses the
+  network. A missing data directory errors without being created.
+- **Prefix and cache math.** Prompt evidence is incomplete when either request
+  body is missing, non-JSON, or marked `request_body_truncated`; no diff or
+  estimate is inferred from it. With complete evidence, unchanged top-level
+  request fields plus leading identical messages or input items are serialized
+  canonically for the prefix bytes, and the full current request is serialized
+  the same way for request bytes. When a baseline is selected, prompt evidence
+  is complete, and current input tokens are reported and positive, the
+  unchanged-prefix token estimate is
+  `round(input_tokens * prefix_bytes / request_bytes)` and is labeled an
+  estimate; otherwise it is `unavailable` with a reason. Usage presence matches
+  the record: an explicit zero stays `0`, an omitted count stays `unreported`,
+  and no drop is claimed when either side is unreported or no baseline is
+  selected. The estimate is compared with the reported cached count only as
+  consistency with the visible prefix, never as proof of provider cache
+  behavior; identical inputs and missing telemetry leave the cause unknown.
+- **Compaction metadata.** Session identity uses the same header list as
+  comparison. Transcript resolution is `-session-file`, then
+  `$CAKE_DATA_DIR/sessions/<session>.jsonl`, then
+  `~/.local/share/cake/sessions/<session>.jsonl`; a session id used as a
+  filename must be a single safe path element. An isolated read-only reader
+  skips malformed lines and records for other sessions, prefers the nearest
+  committed `compaction_end` at or before the exchange start, and falls back to
+  a `compaction` record with a checkpoint id only when no end record exists.
+  Only metadata is decoded (path:line, timestamp, checkpoint id, trigger, cause,
+  strategy, retired/retained counts, estimated before/after tokens, elapsed
+  time to the exchange, and whether it postdates the baseline). Summary bodies
+  and transcript content are never printed. A missing session id, transcript,
+  or checkpoint prints `compaction: unavailable` with the expected path and
+  still exits successfully; Cake is optional.
+- **Output.** Text is the default; `-json` emits one stable JSON document with
+  the same evidence. Neither form prints raw request or response bodies,
+  credential values, checkpoint summaries, or transcript content; prompt
+  previews match the inspector's. Exit is non-zero for an unreadable or invalid
+  target, an ineligible or unreadable baseline, or invalid options.
+
 ## Record schema
 
 One JSON file per exchange at `<data-dir>/exchanges/<id>.json`. A disk-backed
@@ -304,7 +361,9 @@ authentication, so it is only appropriate on a trusted network.
 - `internal/proxy` — transparent relay and stream capture
 - `internal/capture` — in-memory and on-disk exchange store
 - `internal/openai` — usage, model, and output-text extraction for both APIs
-- `internal/compare` — related-turn selection, prompt structure diff, cache drop
+- `internal/compare` — related-turn selection, prompt structure diff, prefix/token estimate, cache drop
+- `internal/explain` — read-only CLI explanation resolution and text/JSON rendering
+- `internal/cakesession` — isolated read-only compaction metadata from Cake transcripts
 - `internal/sse` — incremental server-sent event parser
 - `internal/web` — embedded inspector UI and JSON API
 
@@ -318,12 +377,25 @@ authentication, so it is only appropriate on a trusted network.
   precedence for overlapping representations.
 - `internal/compare`: session-aware baseline selection, upstream/API/model
   filtering, changed instructions, reordered tools, append-only turns,
-  incomplete request evidence, and cache drops with unknown or possible causes.
+  incomplete request evidence, cache drops with unknown or possible causes,
+  prefix byte quantification, token estimates, truncated/non-JSON/missing
+  evidence, and usage presence helpers.
 - `internal/capture`: lifecycle, start-record persistence and atomic
   replacement, interrupted recovery, retained interrupted records, clear during
   a request, memory-only mode, permissions, redaction, omitted-event counts,
   live response/timing fields, cursor-clamped projections, completion at the
-  event cap, and cache presence through a reload including legacy records.
+  event cap, cache presence through a reload including legacy records, and
+  read-only record loaders shared with store decoding without creating or
+  pruning files.
+- `internal/cakesession`: nearest committed checkpoint at or before the
+  exchange, compaction-record fallback, malformed lines, session filtering,
+  missing files, and read-only access.
+- `internal/explain`: a post-compaction miss fixture (messages[4], 8,960 cached
+  vs ~9,170 estimated prefix tokens), text and JSON evidence, explicit
+  zero/unreported/zero input, incomplete and truncated bodies, path-target and
+  automatic/explicit baselines, section markers, read-only proof with more
+  records than the store keep default, missing data directories, transcript
+  resolution and degradation, and unsafe session ids.
 - `internal/proxy`: path mapping, header and credential handling, verbatim
   relay, incremental SSE delivery (the test blocks the upstream until the
   client has read the first event), early recognition of a mislabeled stream
@@ -342,5 +414,5 @@ authentication, so it is only appropriate on a trusted network.
 - `internal/web`: index/assets, config, list/detail, incremental live events
   (initial, suffix, repeated, past-end, invalid, missing, and completion after
   omission), comparison selection and cache evidence, clear, 404.
-- `cmd/cake-proxy`: listen validation, public base formatting, usage text, and
-  flag wiring.
+- `cmd/cake-proxy`: listen validation, public base formatting, usage text
+  including `explain`, explain flag wiring, and Cake sessions-dir resolution.

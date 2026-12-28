@@ -120,11 +120,11 @@ func TestBuildKnownSessionWithoutMatchingCompleteCandidateNeedsChoice(t *testing
 
 func TestSessionIDHeaderVariants(t *testing.T) {
 	for _, header := range []string{"X-Opencode-Session", "Openai-Session-Id", "X-Openai-Session", "X-Session-Id", "Session-Id"} {
-		if got := sessionID(map[string][]string{header: {"session-1"}}); got != "session-1" {
-			t.Errorf("sessionID(%q) = %q", header, got)
+		if got := SessionID(map[string][]string{header: {"session-1"}}); got != "session-1" {
+			t.Errorf("SessionID(%q) = %q", header, got)
 		}
 	}
-	if got := sessionID(map[string][]string{"X-Session-Id": {"  "}}); got != "" {
+	if got := SessionID(map[string][]string{"X-Session-Id": {"  "}}); got != "" {
 		t.Fatalf("blank session = %q", got)
 	}
 }

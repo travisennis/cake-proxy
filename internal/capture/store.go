@@ -359,21 +359,10 @@ func (s *Store) load() error {
 			continue
 		}
 		path := filepath.Join(s.exchangesDir(), entry.Name())
-		data, err := os.ReadFile(path)
+		record, err := ReadExchangeFile(path)
 		if err != nil {
-			s.log.Warn("read exchange", "path", path, "error", err)
+			s.log.Warn("load exchange", "path", path, "error", err)
 			continue
-		}
-		var record Exchange
-		if err := json.Unmarshal(data, &record); err != nil {
-			s.log.Warn("parse exchange", "path", path, "error", err)
-			continue
-		}
-		if record.ID == "" {
-			record.ID = strings.TrimSuffix(entry.Name(), ".json")
-		}
-		if record.State == StateInFlight {
-			record.State = StateInterrupted
 		}
 		loaded = append(loaded, &record)
 	}

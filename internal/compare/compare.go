@@ -102,7 +102,7 @@ type structure struct {
 func Build(current capture.Exchange, earlier []capture.Exchange, baselineID string) (Result, error) {
 	result := Result{
 		Selection:  SelectionNone,
-		Session:    sessionID(current.RequestHeaders),
+		Session:    SessionID(current.RequestHeaders),
 		Candidates: []Candidate{},
 		Prompt:     Prompt{Sections: []Section{}},
 		Notes:      []string{},
@@ -126,8 +126,8 @@ func Build(current capture.Exchange, earlier []capture.Exchange, baselineID stri
 			ID:          exchange.ID,
 			StartedAt:   exchange.StartedAt,
 			State:       exchange.State,
-			Session:     sessionID(exchange.RequestHeaders),
-			SameSession: result.Session != "" && sessionID(exchange.RequestHeaders) == result.Session,
+			Session:     SessionID(exchange.RequestHeaders),
+			SameSession: result.Session != "" && SessionID(exchange.RequestHeaders) == result.Session,
 			Usage:       cloneUsage(exchange.Usage),
 		})
 	}
@@ -149,7 +149,7 @@ func Build(current capture.Exchange, earlier []capture.Exchange, baselineID stri
 			if related[i].State != capture.StateComplete {
 				continue
 			}
-			if sessionID(related[i].RequestHeaders) != result.Session {
+			if SessionID(related[i].RequestHeaders) != result.Session {
 				continue
 			}
 			baseline = &related[i]
@@ -214,10 +214,10 @@ func sameUpstream(a, b string) bool {
 	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
 }
 
-// sessionID returns the first non-empty value from a known explicit session
+// SessionID returns the first non-empty value from a known explicit session
 // header. Header names are matched case-insensitively because stored records
 // may have been loaded from older files.
-func sessionID(headers map[string][]string) string {
+func SessionID(headers map[string][]string) string {
 	for _, wanted := range []string{
 		"X-Opencode-Session",
 		"Openai-Session-Id",
@@ -465,8 +465,8 @@ func compareCache(current, baseline capture.Exchange, prompt Prompt) Cache {
 		CurrentUsage:  cloneUsage(current.Usage),
 		BaselineUsage: cloneUsage(baseline.Usage),
 	}
-	currentCached, currentReported := cachedCount(current.Usage)
-	baselineCached, baselineReported := cachedCount(baseline.Usage)
+	currentCached, currentReported := CachedCount(current.Usage)
+	baselineCached, baselineReported := CachedCount(baseline.Usage)
 	switch {
 	case !currentReported:
 		cache.Explanation = "The current exchange did not report a cache count; no cache drop is claimed."
@@ -518,11 +518,22 @@ func firstChangedSection(sections []Section) string {
 	return "the visible request"
 }
 
-func cachedCount(usage *capture.Usage) (int64, bool) {
+// CachedCount reports the cached input count and whether the provider
+// reported it. An explicit zero is reported; a nil count is not.
+func CachedCount(usage *capture.Usage) (int64, bool) {
 	if usage == nil || usage.CachedInputTokens == nil {
 		return 0, false
 	}
 	return *usage.CachedInputTokens, true
+}
+
+// InputCount reports the input token count and whether the provider reported
+// it. An explicit zero is reported; a nil count is not.
+func InputCount(usage *capture.Usage) (int64, bool) {
+	if usage == nil || usage.InputTokens == nil {
+		return 0, false
+	}
+	return *usage.InputTokens, true
 }
 
 func itemNoun(name string) string {

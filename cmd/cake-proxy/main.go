@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/travisennis/cake-proxy/internal/capture"
+	"github.com/travisennis/cake-proxy/internal/explain"
 	"github.com/travisennis/cake-proxy/internal/proxy"
 	"github.com/travisennis/cake-proxy/internal/version"
 	"github.com/travisennis/cake-proxy/internal/web"
@@ -41,6 +42,8 @@ func run(args []string) int {
 		case "help", "-h", "--help":
 			usage(os.Stdout)
 			return 0
+		case "explain":
+			return runExplain(args[1:], os.Stdout, os.Stderr)
 		}
 	}
 
@@ -177,6 +180,51 @@ func run(args []string) int {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdownCtx)
+	}
+	return 0
+}
+
+func runExplain(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("cake-proxy explain", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { explainUsage(stderr) }
+	dataDir := flags.String("data-dir", "", "capture store directory; empty is memory-only")
+	baseline := flags.String("baseline", "", "eligible earlier exchange id to compare against")
+	sessionFile := flags.String("session-file", "", "Cake session transcript JSONL file")
+	jsonOut := flags.Bool("json", false, "emit one JSON document instead of text")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	dataDirExplicit := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "data-dir" {
+			dataDirExplicit = true
+		}
+	})
+	if flags.NArg() != 1 {
+		fmt.Fprintln(stderr, "cake-proxy explain: expected one exchange id or record path")
+		explainUsage(stderr)
+		return 2
+	}
+	resolvedDataDir := *dataDir
+	if !dataDirExplicit {
+		resolvedDataDir = envOr("CAKE_PROXY_DATA_DIR", defaultDataDir())
+	}
+	opts := explain.Options{
+		Target:          flags.Arg(0),
+		DataDir:         resolvedDataDir,
+		DataDirExplicit: dataDirExplicit,
+		Baseline:        *baseline,
+		SessionFile:     *sessionFile,
+		SessionsDir:     defaultCakeSessionsDir(),
+		JSON:            *jsonOut,
+	}
+	if err := explain.Run(opts, stdout); err != nil {
+		fmt.Fprintln(stderr, "cake-proxy explain:", err)
+		return 1
 	}
 	return 0
 }
@@ -331,6 +379,17 @@ func defaultDataDir() string {
 	return filepath.Join(home, ".local", "share", "cake-proxy")
 }
 
+func defaultCakeSessionsDir() string {
+	if dir := os.Getenv("CAKE_DATA_DIR"); dir != "" {
+		return filepath.Join(dir, "sessions")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".local", "share", "cake", "sessions")
+}
+
 func envOr(name, fallback string) string {
 	if value := os.Getenv(name); value != "" {
 		return value
@@ -343,6 +402,7 @@ func usage(out io.Writer) {
 
 Usage:
   cake-proxy -upstream <url> [flags]
+  cake-proxy explain <id-or-path> [flags]
   cake-proxy version | -version | --version
   cake-proxy help | -h | --help
 
@@ -354,6 +414,14 @@ relayed as they arrive. Retained stream events are bounded; the final usage
 inspector loads the selected record once and then follows new events by cursor.
 It can compare a turn with an earlier related turn and explain a reported cache
 drop. Point cake at http://127.0.0.1:8787/v1.
+
+The cake-proxy explain command is a read-only diagnostic over captured
+exchanges. It prints the visible prefix diff against an eligible baseline,
+cache-token arithmetic with a labeled unchanged-prefix estimate, and optional
+committed compaction metadata from a Cake session transcript. It reads only
+capture files and, when available, that transcript; it never binds a port,
+never calls the network, never writes or prunes files, and never requires Cake.
+Run cake-proxy explain -h for its flags and target/baseline rules.
 
 Flags:
   -listen <host:port>          listen address (default %s, $CAKE_PROXY_LISTEN)
@@ -370,6 +438,12 @@ Flags:
   -max-capture-mb <n>          largest request or response body retained, in MiB
                                (0 uses -max-body-mb)
   -allow-remote                allow a non-loopback bind (no UI authentication)
+
+Explain flags (cake-proxy explain <id-or-path>):
+  -data-dir <path>             capture store for an exchange id target
+  -baseline <id>               explicit eligible earlier exchange id
+  -session-file <path>         Cake session transcript JSONL file
+  -json                        emit one stable JSON document
 
 The request admission limit is checked while reading the client body. A
 request over it is rejected locally with 413 and never reaches the upstream;
@@ -395,4 +469,47 @@ intermediate only if the upstream omits it; for a self-signed local provider,
 include the self-signed certificate. The upstream URL host must still appear
 in the certificate, and an HTTP upstream rejects the flag.
 `, defaultListen)
+}
+
+func explainUsage(out io.Writer) {
+	fmt.Fprint(out, `cake-proxy explain - read-only cache-miss diagnosis for one exchange
+
+Usage:
+  cake-proxy explain <id-or-path> [flags]
+
+Prints the visible prefix diff against an eligible baseline, cache-token
+arithmetic with a labeled unchanged-prefix estimate, and optional committed
+compaction metadata from a Cake session transcript. The command is read-only:
+it never writes, creates, prunes, or locks files, never binds a listener,
+never calls the network, and never requires Cake to be installed.
+
+Targets and baselines:
+  <id>    reads <data-dir>/exchanges/<id>.json; the data dir follows
+          -data-dir, $CAKE_PROXY_DATA_DIR, $XDG_DATA_HOME/cake-proxy, then
+          ~/.local/share/cake-proxy. An empty data dir is memory-only and
+          cannot be explained.
+  <path>  reads one record JSON file directly (absolute, containing a path
+          separator, or ending in .json). Baselines resolve from its parent
+          directory; -data-dir with a path target is an error.
+  Without -baseline, a matching explicit session header selects the latest
+  earlier complete exchange automatically. Otherwise no baseline is selected;
+  -baseline <id> picks an eligible earlier exchange from the candidate
+  directory.
+
+Transcripts:
+  -session-file <path>      use that Cake session transcript JSONL file;
+  otherwise $CAKE_DATA_DIR/sessions/<session>.jsonl when CAKE_DATA_DIR is set,
+  else ~/.local/share/cake/sessions/<session>.jsonl.
+
+Flags:
+  -data-dir <path>          capture store for an exchange id target
+  -baseline <id>            explicit eligible earlier exchange id
+  -session-file <path>      Cake session transcript JSONL file
+  -json                     emit one stable JSON document instead of text
+
+Text prints reported usage presence as 0 or unreported and labels the
+unchanged-prefix token estimate as an estimate, not proof. JSON is one stable
+document with the same evidence; neither form prints raw request/response
+bodies, credentials, checkpoint summaries, or transcript content.
+`)
 }

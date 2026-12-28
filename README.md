@@ -71,6 +71,35 @@ For `install.sh` or a verified archive, see the shared [install and verification
 
 Comparison is read-time only. Full behavior: [`docs/design.md`](docs/design.md#comparing-related-turns).
 
+## Explain a cache miss from the terminal
+
+`cake-proxy explain` gives the inspector's comparison analysis a terminal and
+agent-friendly surface over the same capture files:
+
+```sh
+cake-proxy explain <exchange-id>
+cake-proxy explain path/to/<id>.json --baseline <earlier-id> --json
+```
+
+It prints the visible prefix diff against an eligible baseline, cache-token
+arithmetic with a clearly labeled unchanged-prefix token estimate, and the
+nearest committed Cake compaction checkpoint when the session transcript is
+available. The command is read-only: it never creates, writes, or prunes files,
+binds a listener, calls the network, or requires Cake to be installed. A
+missing transcript or checkpoint degrades to `compaction: unavailable`.
+
+- `<id>` reads `<data-dir>/exchanges/<id>.json` through the same `-data-dir`,
+  `$CAKE_PROXY_DATA_DIR`, and XDG chain as the proxy; `<path>` reads one record
+  file and resolves baselines from its parent directory.
+- Without `-baseline`, a matching explicit session header selects the latest
+  earlier complete exchange automatically; otherwise no baseline is guessed.
+- `-session-file <path>` overrides the transcript; otherwise
+  `$CAKE_DATA_DIR/sessions/<session>.jsonl` or
+  `~/.local/share/cake/sessions/<session>.jsonl` is used when present.
+- Usage presence is preserved: an explicit zero is `0`, an omitted count is
+  `unreported`. The prefix token estimate is an estimate, not proof of provider
+  cache behavior, and incomplete or truncated captures produce no estimate.
+
 ## Credentials
 
 By default the client credential is forwarded untouched. With `-upstream-key-env NAME`, the proxy replaces it with `$NAME`, so Cake can keep a dummy `api_key_env` while the real key never enters the Cake process. Credential headers are stored as `<redacted>`, including the header named by `-upstream-key-header`; sensitive query parameters are stored as `redacted`. Bodies are stored verbatim: treat the capture store as sensitive. Full rules: [`docs/design.md`](docs/design.md#credentials).

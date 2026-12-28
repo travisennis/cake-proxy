@@ -89,6 +89,106 @@ func TestUsageMentionsUpstreamCAFile(t *testing.T) {
 	}
 }
 
+func TestUsageMentionsExplain(t *testing.T) {
+	var out bytes.Buffer
+	usage(&out)
+	for _, want := range []string{
+		"cake-proxy explain <id-or-path> [flags]",
+		"read-only diagnostic",
+		"never binds a port",
+		"never calls the network",
+		"requires Cake",
+		"Explain flags",
+		"-baseline <id>",
+		"-session-file <path>",
+		"-json",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("usage missing %q:\n%s", want, out.String())
+		}
+	}
+
+	out.Reset()
+	explainUsage(&out)
+	for _, want := range []string{
+		"cake-proxy explain <id-or-path> [flags]",
+		"read-only",
+		"never binds a listener",
+		"never calls the network",
+		"never requires Cake",
+		"Targets and baselines",
+		"Transcripts",
+		"-session-file <path>",
+		"-json",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("explain usage missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestRunExplainFlagWiring(t *testing.T) {
+	root := t.TempDir()
+	exchanges := filepath.Join(root, "exchanges")
+	if err := os.MkdirAll(exchanges, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	record := `{"id":"target","state":"complete","api":"chat_completions","model":"m","upstream_url":"https://api.test/v1/chat/completions","request_body":{"json":{"model":"m","messages":[]}},"usage":{"input_tokens":100,"cached_input_tokens":50}}`
+	if err := os.WriteFile(filepath.Join(exchanges, "target.json"), []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runExplain([]string{"-data-dir", root, "-json", "target"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, stderr = %s", code, stderr.String())
+	}
+	for _, want := range []string{
+		`"exchange_id": "target"`,
+		`"input_tokens": 100`,
+		`"cached_input_tokens": 50`,
+		`"compaction": {`,
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("explain JSON missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runExplain(nil, &stdout, &stderr); code != 2 {
+		t.Fatalf("missing target exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "expected one exchange id or record path") {
+		t.Fatalf("missing target stderr = %s", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	targetPath := filepath.Join(exchanges, "target.json")
+	if code := runExplain([]string{"-data-dir", root, targetPath}, &stdout, &stderr); code != 1 {
+		t.Fatalf("path target with data dir exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "-data-dir cannot be combined with a record path target") {
+		t.Fatalf("path target stderr = %s", stderr.String())
+	}
+}
+
+func TestDefaultCakeSessionsDir(t *testing.T) {
+	cakeDir := filepath.Join(t.TempDir(), "cake")
+	t.Setenv("CAKE_DATA_DIR", cakeDir)
+	if got, want := defaultCakeSessionsDir(), filepath.Join(cakeDir, "sessions"); got != want {
+		t.Fatalf("defaultCakeSessionsDir() = %q, want %q", got, want)
+	}
+
+	home := t.TempDir()
+	t.Setenv("CAKE_DATA_DIR", "")
+	t.Setenv("HOME", home)
+	if got, want := defaultCakeSessionsDir(), filepath.Join(home, ".local", "share", "cake", "sessions"); got != want {
+		t.Fatalf("defaultCakeSessionsDir() fallback = %q, want %q", got, want)
+	}
+}
+
 func TestPublicBase(t *testing.T) {
 	cases := map[string]string{
 		"127.0.0.1:8787": "http://127.0.0.1:8787",
