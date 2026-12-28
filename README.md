@@ -26,6 +26,33 @@ cake-proxy -upstream https://<provider>/v1 -upstream-key-env <UPSTREAM_KEY_ENV>
 # open http://127.0.0.1:8787/ to inspect requests as they arrive
 ```
 
+To send only selected Cake traffic through the proxy while keeping the model
+entry unchanged, see [Selective capture with Cake](#selective-capture-with-cake).
+
+## Selective capture with Cake
+
+The `[[models]]` entry above sends every request for that model through the
+proxy. Cake can instead keep its model entry pointed at the real provider and
+route only selected request classes through the proxy with a `[proxy]` section
+in `~/.config/cake/settings.toml`:
+
+```toml
+[proxy]
+url = "http://127.0.0.1:8787/v1"
+requests = ["compaction", "reuse"]
+```
+
+`requests` accepts `main` (normal agent turns), `compaction` (context
+compaction summaries), and `reuse` (`--reuse-last-request` sends, which is what
+cake-suggest uses). Omit `requests` to route all three classes; `[]` routes
+none. Cake keeps the original model entry, API key, provider headers, and
+provider identity, so provider inference, session pinning, and captured-request
+reuse behave as they do without the proxy. `url` must be a loopback `http://`
+URL with no credentials, query, or fragment; in a project `.cake/settings.toml`
+the `[proxy]` section is authority-bearing and requires `cake trust`. Available
+on Cake `master` (not yet in a tagged release); see Cake's [configuration
+docs](https://github.com/travisennis/cake/blob/master/docs/configuration.md#recording-proxy).
+
 ## Install
 
 ```sh
@@ -101,8 +128,8 @@ with `--allow-session-model-change` after reviewing the diff.
 ## Limitations
 
 - **Not for the Codex ChatGPT subscription backend.** Cake keys Codex request shaping and auth on the exact `base_url`; the proxy hides it.
-- **Provider inference is lost.** Add `provider = "opencode"` or `"openrouter"` to preserve provider-specific headers.
-- **Resuming is model-entry bound.** Sessions pin the model entry and `base_url`; a new proxy-backed entry starts a new session.
+- **Provider inference is lost.** Add `provider = "opencode"` or `"openrouter"` to preserve provider-specific headers. Not an issue with Cake's `[proxy]` routing ([above](#selective-capture-with-cake)), which keeps the original model entry.
+- **Resuming is model-entry bound.** Sessions pin the model entry and `base_url`; a new proxy-backed entry starts a new session. Cake's `[proxy]` routing ([above](#selective-capture-with-cake)) keeps the original entry and its identity.
 - One upstream per proxy process; the inspector is unauthenticated and loopback-only.
 - Captured bodies contain prompts, tool output, and model responses.
 
