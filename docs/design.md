@@ -2,13 +2,37 @@
 
 ## Purpose
 
-`cake-proxy` is a local, inspecting reverse proxy. Cake points one
-`[[models]]` entry at `http://127.0.0.1:8787/v1`; the proxy forwards each
-request to a real OpenAI-compatible provider and keeps a record of what was
-sent and returned. No Cake changes are required.
+`cake-proxy` is a local, inspecting reverse proxy. It forwards each request to
+a real OpenAI-compatible provider and keeps a record of what was sent and
+returned. Cake reaches it through a proxy-backed `[[models]]` entry or through
+selective `[proxy]` routing; the relay treats both the same.
 
 The proxy is not a gateway or a policy layer. It does not route by model, add
-tools, transform prompts, or retry requests.
+tools, transform prompts, or retry requests. Which Cake requests reach the
+proxy is a Cake-side decision; every request that arrives is relayed the same
+way.
+
+## Cake routing
+
+- **Proxy-backed model entry.** Cake sets a `[[models]]` entry or profile to
+  `base_url = "http://127.0.0.1:8787/v1"`. Every request for that entry goes
+  through the proxy with no Cake changes. The proxy URL becomes the session's
+  pinned provider identity, provider inference from the hostname is lost (set
+  `provider` on the entry to preserve provider-specific headers), and sessions
+  and `--reuse-last-request` captures stay bound to that entry.
+- **Selective `[proxy]` routing.** Cake keeps its model entry pointed at the
+  real provider and adds a `[proxy]` table to `~/.config/cake/settings.toml`
+  with a loopback `url` and an optional `requests` list. `requests` names the
+  classes sent through the proxy: `main` (normal agent turns), `compaction`
+  (compaction summaries), and `reuse` (`--reuse-last-request` sends, which is
+  what cake-suggest makes). Omitting `requests` routes all three; `[]` routes
+  none. Only the destination URL changes, so the request keeps the original
+  model entry's API key, provider headers, and provider identity; provider
+  inference, session pinning, and captured-request reuse behave as they do
+  without the proxy. Cake appends `/chat/completions` or `/responses` to
+  `url` as it does to a model `base_url`; `url` must be a loopback `http://`
+  URL with no credentials, query, or fragment. Requires Cake `master` (not yet
+  in a tagged release); the full rules are in Cake's `docs/configuration.md`.
 
 ## Request flow
 
@@ -56,14 +80,16 @@ Two modes:
 - `-upstream-key-env NAME`: substitute `$NAME` for the configured header
 
 Cake requires a non-empty `api_key_env`, so the client sends a placeholder in
-the substitution mode. The upstream key is read from the environment at startup
-and is never stored. The store redacts `Authorization`, `Proxy-Authorization`,
-`Cookie`, `Set-Cookie`, `X-Api-Key`, `Api-Key`, `Openai-Api-Key`, `X-Auth-Token`,
-`X-Goog-Api-Key`, and `Anthropic-Api-Key`, plus the header named by
-`-upstream-key-header` even when it is not in that list. Sensitive query
-parameters (`api_key`, `apikey`, `key`, `token`, `access_token`,
-`authorization`) are stored as `redacted`. A query that `url.ParseQuery` cannot
-parse is omitted from stored metadata; the original query is still forwarded.
+the substitution mode. With selective `[proxy]` routing Cake sends the model
+entry's original credential and `-upstream-key-env` is optional. The upstream
+key is read from the environment at startup and is never stored. The store
+redacts `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`,
+`X-Api-Key`, `Api-Key`, `Openai-Api-Key`, `X-Auth-Token`, `X-Goog-Api-Key`,
+and `Anthropic-Api-Key`, plus the header named by `-upstream-key-header` even
+when it is not in that list. Sensitive query parameters (`api_key`, `apikey`,
+`key`, `token`, `access_token`, `authorization`) are stored as `redacted`. A
+query that `url.ParseQuery` cannot parse is omitted from stored metadata; the
+original query is still forwarded.
 Transport and request-build errors are rewritten with the target URL's query
 redacted before they reach the record, logs, or the client. Request and response
 bodies are stored verbatim; the UI and API are loopback-only.
