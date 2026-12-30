@@ -85,6 +85,15 @@ func TestIndexAndAssets(t *testing.T) {
 	if !strings.Contains(body, "/events?cursor=") || !strings.Contains(body, "mergeLive") {
 		t.Fatal("inspector does not poll incremental events")
 	}
+
+	response, body = get(t, server.URL+"/assets/")
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("asset directory status = %d, body = %s", response.StatusCode, body)
+	}
+	response, body = get(t, server.URL+"/assets/missing.js")
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing asset status = %d, body = %s", response.StatusCode, body)
+	}
 }
 
 func TestConfig(t *testing.T) {

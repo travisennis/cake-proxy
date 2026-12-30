@@ -30,6 +30,7 @@ type handler struct {
 	info   Info
 	log    *slog.Logger
 	index  []byte
+	static fs.FS
 	assets http.Handler
 }
 
@@ -51,6 +52,7 @@ func New(store *capture.Store, info Info, logger *slog.Logger) (http.Handler, er
 		info:   info,
 		log:    logger,
 		index:  index,
+		static: sub,
 		assets: http.StripPrefix("/assets/", http.FileServer(http.FS(sub))),
 	}
 
@@ -78,6 +80,16 @@ func (h *handler) serveIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) serveAsset(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("path")
+	if name == "" || !fs.ValidPath(name) {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+	info, err := fs.Stat(h.static, name)
+	if err != nil || info.IsDir() {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	h.assets.ServeHTTP(w, r)
