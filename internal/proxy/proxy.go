@@ -189,12 +189,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	body, err := readRequestBody(w, r, p.maxRequest)
 	if err != nil {
+		state := capture.StateError
 		status := http.StatusBadRequest
 		message := "read request body: " + err.Error()
 		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		switch {
+		case errors.As(err, &tooLarge):
 			status = http.StatusRequestEntityTooLarge
 			message = fmt.Sprintf("request body exceeds %d bytes", p.maxRequest)
+		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+			state = capture.StateCanceled
+			status = 499
+			message = "client canceled the request"
 		}
 		exchangeID := p.store.Begin(capture.Meta{
 			Method:         r.Method,
@@ -205,7 +211,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			RequestHeaders: capture.RedactHeaders(r.Header, p.keyHeader),
 		})
 		w.Header().Set("X-Cake-Proxy-Exchange", exchangeID)
-		p.finishError(exchangeID, status, message)
+		p.finishFailure(exchangeID, state, status, message)
 		http.Error(w, "cake-proxy: "+message, status)
 		return
 	}
@@ -260,12 +266,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := p.now()
 	response, err := p.client.Do(upstreamRequest)
 	if err != nil {
+		state := capture.StateError
 		status := http.StatusBadGateway
-		if errors.Is(err, context.Canceled) {
-			status = 499
-		}
 		message := "upstream request failed: " + sanitizeError(err, upstreamRequest.URL)
-		p.finishError(exchangeID, status, message)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			state = capture.StateCanceled
+			status = 499
+			message = "client canceled the request"
+		}
+		p.finishFailure(exchangeID, state, status, message)
 		http.Error(w, "cake-proxy: "+message, status)
 		return
 	}
@@ -342,9 +351,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) finishError(id string, status int, message string) {
-	p.log.Warn("proxy request failed", "id", id, "status", status, "error", message)
+	p.finishFailure(id, capture.StateError, status, message)
+}
+
+func (p *Proxy) finishFailure(id, state string, status int, message string) {
+	if state == capture.StateCanceled {
+		p.log.Info("proxy request canceled", "id", id, "status", status)
+	} else {
+		p.log.Warn("proxy request failed", "id", id, "status", status, "error", message)
+	}
 	p.store.Finish(id, capture.Finish{
-		State:  capture.StateError,
+		State:  state,
 		Status: status,
 		Error:  message,
 	})

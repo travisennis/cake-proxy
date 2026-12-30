@@ -1310,6 +1310,46 @@ func serveProxy(t *testing.T, relay *Proxy, path string, writer http.ResponseWri
 	return writer.Header().Get("X-Cake-Proxy-Exchange")
 }
 
+func TestCancelBeforeUpstreamResponseIsCanceled(t *testing.T) {
+	relay, store := testRelay(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, r.Context().Err()
+	}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	writer := httptest.NewRecorder()
+	id := serveProxy(t, relay, "/v1/chat/completions", writer, ctx)
+
+	record := waitForRecord(t, store, id)
+	if record.State != capture.StateCanceled || record.Status != 499 {
+		t.Fatalf("state/status = %q / %d, want canceled / 499", record.State, record.Status)
+	}
+	if record.Error != "client canceled the request" {
+		t.Fatalf("error = %q", record.Error)
+	}
+}
+
+type errorReader struct{ err error }
+
+func (r errorReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestRequestBodyReadCancelIsCanceled(t *testing.T) {
+	relay, store := testRelay(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return upstreamResponse(r, "application/json", io.NopCloser(strings.NewReader(`{}`))), nil
+	}))
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", errorReader{err: context.Canceled})
+	writer := httptest.NewRecorder()
+	relay.ServeHTTP(writer, request)
+
+	id := writer.Header().Get("X-Cake-Proxy-Exchange")
+	record := waitForRecord(t, store, id)
+	if record.State != capture.StateCanceled || record.Status != 499 {
+		t.Fatalf("state/status = %q / %d, want canceled / 499", record.State, record.Status)
+	}
+	if record.Error != "client canceled the request" {
+		t.Fatalf("error = %q", record.Error)
+	}
+}
+
 func TestCompleteResponseThenClientCloseIsComplete(t *testing.T) {
 	body := `{"model":"m","choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`
 	relay, store := testRelay(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
