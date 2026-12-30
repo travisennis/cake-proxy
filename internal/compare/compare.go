@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/travisennis/cake-proxy/internal/capture"
 	"github.com/travisennis/cake-proxy/internal/openai"
@@ -579,10 +580,14 @@ func firstPreview(items []any) string {
 func preview(value any) string {
 	const limit = 420
 	text := canonical(value)
-	if len(text) > limit {
-		return text[:limit] + "…"
+	if len(text) <= limit {
+		return text
 	}
-	return text
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "…"
 }
 
 func canonical(value any) string {

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/travisennis/cake-proxy/internal/capture"
 	"github.com/travisennis/cake-proxy/internal/openai"
@@ -381,6 +382,21 @@ func TestBuildFiltersByUpstreamAPIModelAndTime(t *testing.T) {
 	}
 	if len(result.Candidates) != 0 || result.BaselineID != "" {
 		t.Fatalf("candidates = %#v", result.Candidates)
+	}
+}
+
+func TestPreviewTruncatesAtRuneBoundary(t *testing.T) {
+	raw := strings.Repeat("é", 300)
+	got := preview(raw)
+	if !utf8.ValidString(got) {
+		t.Fatalf("preview is not valid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Fatalf("preview is missing the truncation marker: %q", got)
+	}
+	trimmed := strings.TrimSuffix(got, "…")
+	if len(trimmed) > 420 || !strings.HasPrefix(canonical(raw), trimmed) {
+		t.Fatalf("preview body = %q (length %d)", trimmed, len(trimmed))
 	}
 }
 
