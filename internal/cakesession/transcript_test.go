@@ -123,6 +123,24 @@ func TestFindFallsBackToCompactionRecordWithoutEnd(t *testing.T) {
 	}
 }
 
+func TestFindSkipsOversizedLines(t *testing.T) {
+	sessionID := "session-1"
+	at := time.Date(2026, 12, 28, 19, 36, 21, 0, time.UTC)
+	oversized := `{"type":"message","content":"` + strings.Repeat("x", maxLineBytes+1024) + `"}`
+	path := writeTranscript(
+		t,
+		oversized,
+		compactionEndLine(sessionID, "cp-after", at.Add(-time.Second), "committed"),
+	)
+	checkpoint, err := Find(path, sessionID, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint.CheckpointID != "cp-after" || checkpoint.Line != 2 {
+		t.Fatalf("checkpoint = %#v", checkpoint)
+	}
+}
+
 func TestFindSkipsMalformedLinesAndMissingFiles(t *testing.T) {
 	sessionID := "session-1"
 	at := time.Date(2026, 12, 28, 19, 36, 21, 0, time.UTC)

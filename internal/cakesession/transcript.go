@@ -17,6 +17,11 @@ import (
 // requested time was found in the transcript.
 var ErrNotFound = errors.New("no committed compaction checkpoint found")
 
+// maxLineBytes bounds one transcript line retained for decoding. Longer lines
+// are skipped instead of being buffered without bound. A committed compaction
+// record carries metadata only, well below this limit.
+const maxLineBytes = 4 << 20
+
 // Checkpoint is the compaction metadata preserved from a committed checkpoint
 // record. Summary bodies, prompts, and other transcript content are not kept.
 type Checkpoint struct {
@@ -51,8 +56,8 @@ type transcriptRecord struct {
 // Find opens path read-only and returns the nearest committed compaction
 // checkpoint at or before at. A compaction_end record with committed status is
 // preferred; a compaction record with a checkpoint id is used only when no
-// compaction_end record exists for that checkpoint id. Malformed lines and
-// records for other sessions are skipped. It never writes to the transcript.
+// compaction_end record exists for that checkpoint id. Malformed, oversized,
+// and other-session lines are skipped. It never writes to the transcript.
 func Find(path, sessionID string, at time.Time) (Checkpoint, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -65,7 +70,16 @@ func Find(path, sessionID string, at time.Time) (Checkpoint, error) {
 	endCheckpoints := make(map[string]bool)
 	var fallbacks []Checkpoint
 	for lineNo := 1; ; lineNo++ {
-		line, readErr := reader.ReadBytes('\n')
+		line, tooLong, readErr := readLineLimited(reader, maxLineBytes)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return Checkpoint{}, readErr
+		}
+		if tooLong {
+			continue
+		}
 		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
 			var record transcriptRecord
 			if err := json.Unmarshal(trimmed, &record); err == nil {
@@ -74,12 +88,6 @@ func Find(path, sessionID string, at time.Time) (Checkpoint, error) {
 					&bestEnd, endCheckpoints, &fallbacks,
 				)
 			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return Checkpoint{}, readErr
 		}
 	}
 	if bestEnd != nil {
@@ -100,6 +108,31 @@ func Find(path, sessionID string, at time.Time) (Checkpoint, error) {
 		return Checkpoint{}, ErrNotFound
 	}
 	return *selected, nil
+}
+
+// readLineLimited reads one physical line while retaining at most limit bytes.
+// It reports whether the line exceeded the limit. A line longer than limit is
+// consumed through its end without keeping its contents.
+func readLineLimited(reader *bufio.Reader, limit int) ([]byte, bool, error) {
+	var line []byte
+	tooLong := false
+	for {
+		fragment, isPrefix, err := reader.ReadLine()
+		if len(fragment) > 0 && !tooLong {
+			if len(line)+len(fragment) > limit {
+				tooLong = true
+				line = nil
+			} else {
+				line = append(line, fragment...)
+			}
+		}
+		if err != nil {
+			return line, tooLong, err
+		}
+		if !isPrefix {
+			return line, tooLong, nil
+		}
+	}
 }
 
 func processRecord(
