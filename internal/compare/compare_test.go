@@ -384,6 +384,27 @@ func TestBuildFiltersByUpstreamAPIModelAndTime(t *testing.T) {
 	}
 }
 
+func TestSameUpstreamNormalizesDefaultPorts(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"https://api.test/v1/chat/completions", "https://api.test:443/v1/responses", true},
+		{"http://api.test:80/v1", "http://api.test/v1", true},
+		{"HTTPS://API.TEST/v1", "https://api.test:443/v1", true},
+		{"https://api.test:8443/v1", "https://api.test/v1", false},
+		{"http://api.test/v1", "https://api.test/v1", false},
+		{"https://api.test/v1", "https://other.test/v1", false},
+		{"", "", true},
+		{"", "https://api.test/v1", false},
+	}
+	for _, tc := range cases {
+		if got := sameUpstream(tc.a, tc.b); got != tc.want {
+			t.Errorf("sameUpstream(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
 func TestBuildComparesSameHostWithDifferentQuery(t *testing.T) {
 	current := testExchange(
 		"current", 5, openai.APIChatCompletions, "m", "https://api.test/v1/chat/completions?x=1",
