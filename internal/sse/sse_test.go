@@ -154,6 +154,40 @@ func TestParserOmitsOversizedCRLFFrameAndResumes(t *testing.T) {
 	}
 }
 
+func TestParserStripsLeadingBOM(t *testing.T) {
+	cases := [][]string{
+		{"\xef\xbb\xbfdata: one\n\n"},
+		{"\xef", "\xbb", "\xbfdata: one\n\n"},
+		{"\xef\xbb", "\xbf", "data: one\n\n"},
+		{"", "\xef\xbb\xbf", "data: one\n\n"},
+	}
+	for _, chunks := range cases {
+		var parser Parser
+		var events []Event
+		for _, chunk := range chunks {
+			parser.Feed([]byte(chunk), func(event Event) {
+				events = append(events, event)
+			})
+		}
+		parser.Flush(func(event Event) { events = append(events, event) })
+		want := []Event{{Data: "one"}}
+		if !reflect.DeepEqual(events, want) {
+			t.Errorf("chunks %q: events = %#v, want %#v", chunks, events, want)
+		}
+	}
+}
+
+func TestParserKeepsNonBOMStart(t *testing.T) {
+	var parser Parser
+	var events []Event
+	parser.Feed([]byte("\xefdata: one\n\n"), func(event Event) {
+		events = append(events, event)
+	})
+	if len(events) != 0 {
+		t.Fatalf("partial non-BOM bytes dispatched: %#v", events)
+	}
+}
+
 func TestParserFlush(t *testing.T) {
 	var parser Parser
 	var events []Event

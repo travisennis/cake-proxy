@@ -32,7 +32,13 @@ type Parser struct {
 	// skipping is set after a frame exceeds maxEventBytes. Lines are dropped
 	// through the next empty line, then parsing resumes at the next event.
 	skipping bool
+	// started reports that the stream's first bytes have been inspected for
+	// a UTF-8 BOM. start buffers a possible split BOM prefix across Feed calls.
+	started bool
+	start   []byte
 }
+
+var utf8BOM = []byte{0xef, 0xbb, 0xbf}
 
 // New returns a parser that discards any event whose observed payload exceeds
 // maxEventBytes and resumes at the next event boundary. The omission count is
@@ -45,6 +51,23 @@ func New(maxEventBytes int) *Parser {
 // number of frames omitted because they exceeded the parser's byte budget.
 func (p *Parser) Feed(chunk []byte, emit func(Event)) int {
 	omitted := 0
+	if !p.started {
+		if len(p.start) > 0 {
+			pending := make([]byte, 0, len(p.start)+len(chunk))
+			pending = append(pending, p.start...)
+			pending = append(pending, chunk...)
+			p.start = p.start[:0]
+			chunk = pending
+		}
+		if len(chunk) < len(utf8BOM) && bytes.HasPrefix(utf8BOM, chunk) {
+			p.start = append(p.start[:0], chunk...)
+			return 0
+		}
+		p.started = true
+		if bytes.HasPrefix(chunk, utf8BOM) {
+			chunk = chunk[len(utf8BOM):]
+		}
+	}
 	for len(chunk) > 0 {
 		if p.skipping {
 			// Find the blank line that ends the omitted frame without
@@ -87,6 +110,8 @@ func (p *Parser) Feed(chunk []byte, emit func(Event)) int {
 
 // Flush dispatches an unterminated final event and resets parser state.
 func (p *Parser) Flush(emit func(Event)) {
+	p.started = false
+	p.start = p.start[:0]
 	if p.skipping {
 		p.skipping = false
 		p.buf = p.buf[:0]
