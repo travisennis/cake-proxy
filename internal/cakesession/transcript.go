@@ -38,19 +38,26 @@ type Checkpoint struct {
 	EstimatedAfterTokens  *int64
 }
 
+type transcriptEstimate struct {
+	BeforeTokens *int64 `json:"before_tokens"`
+	AfterTokens  *int64 `json:"after_tokens"`
+}
+
 type transcriptRecord struct {
-	Type                  string `json:"type"`
-	SessionID             string `json:"session_id"`
-	CheckpointID          string `json:"checkpoint_id"`
-	Timestamp             string `json:"timestamp"`
-	Trigger               string `json:"trigger"`
-	Cause                 string `json:"cause"`
-	Strategy              string `json:"strategy"`
-	Status                string `json:"status"`
-	RetiredCount          *int   `json:"retired_count"`
-	RetainedCount         *int   `json:"retained_count"`
-	EstimatedBeforeTokens *int64 `json:"estimated_before_tokens"`
-	EstimatedAfterTokens  *int64 `json:"estimated_after_tokens"`
+	Type                  string              `json:"type"`
+	SessionID             string              `json:"session_id"`
+	CheckpointID          string              `json:"checkpoint_id"`
+	Timestamp             string              `json:"timestamp"`
+	Trigger               string              `json:"trigger"`
+	Cause                 string              `json:"cause"`
+	Strategy              string              `json:"strategy"`
+	Status                string              `json:"status"`
+	RetiredCount          *int                `json:"retired_count"`
+	RetainedCount         *int                `json:"retained_count"`
+	EstimatedBeforeTokens *int64              `json:"estimated_before_tokens"`
+	EstimatedAfterTokens  *int64              `json:"estimated_after_tokens"`
+	EstimatedInput        *transcriptEstimate `json:"estimated_input"`
+	Retained              *[]json.RawMessage  `json:"retained"`
 }
 
 // Find opens path read-only and returns the nearest committed compaction
@@ -187,6 +194,16 @@ func processRecord(
 	if record.CheckpointID == "" || timestamp.After(at) {
 		return
 	}
+	var estimatedBefore, estimatedAfter *int64
+	if record.EstimatedInput != nil {
+		estimatedBefore = record.EstimatedInput.BeforeTokens
+		estimatedAfter = record.EstimatedInput.AfterTokens
+	}
+	var retainedCount *int
+	if record.Retained != nil {
+		count := len(*record.Retained)
+		retainedCount = &count
+	}
 	*fallbacks = append(*fallbacks, Checkpoint{
 		Path:                  path,
 		Line:                  line,
@@ -195,9 +212,8 @@ func processRecord(
 		Trigger:               record.Trigger,
 		Cause:                 record.Cause,
 		Strategy:              record.Strategy,
-		RetiredCount:          record.RetiredCount,
-		RetainedCount:         record.RetainedCount,
-		EstimatedBeforeTokens: record.EstimatedBeforeTokens,
-		EstimatedAfterTokens:  record.EstimatedAfterTokens,
+		RetainedCount:         retainedCount,
+		EstimatedBeforeTokens: estimatedBefore,
+		EstimatedAfterTokens:  estimatedAfter,
 	})
 }

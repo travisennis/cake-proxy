@@ -484,7 +484,8 @@ Flags:
                                HTTPS upstream; chain and hostname checks stay on
   -upstream-key-env <name>     replace the client credential with $<name>
   -upstream-key-header <name>  credential header (default Authorization)
-  -data-dir <path>             capture store (default $CAKE_PROXY_DATA_DIR or
+  -data-dir <path>             capture store (default $CAKE_PROXY_DATA_DIR,
+                               $XDG_DATA_HOME/cake-proxy, or
                                ~/.local/share/cake-proxy; empty is memory-only)
   -keep <n>                    finished exchanges to retain (default 200; 0 keeps all)
   -max-body-mb <n>             compatibility default for both limits (default 64)

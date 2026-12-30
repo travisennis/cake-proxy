@@ -126,6 +126,7 @@ detail: [`docs/design.md`](docs/design.md#request-flow).
 ## Storage
 
 Exchanges are one JSON file each under
+`$XDG_DATA_HOME/cake-proxy/exchanges/` when `XDG_DATA_HOME` is set, otherwise
 `~/.local/share/cake-proxy/exchanges/`; `$CAKE_PROXY_DATA_DIR` or `-data-dir`
 overrides the root. The default keeps the newest 200; `-keep 0` keeps all, and
 `-data-dir ""` is memory-only. Files are mode `0600` inside a `0700` directory.

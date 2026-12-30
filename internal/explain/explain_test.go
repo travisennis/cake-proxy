@@ -171,7 +171,7 @@ func newPostCompactionFixture(t *testing.T) postCompactionFixture {
 	writeExchangeFile(t, filepath.Join(exchangesDir, baselineID+".json"), baseline)
 
 	summary := fmt.Sprintf(
-		`{"type":"compaction","session_id":%q,"checkpoint_id":"cp-1","timestamp":%q,"trigger":"threshold","cause":"mid_task","strategy":"continuation","retired_count":524,"retained_count":2,"estimated_before_tokens":324380,"estimated_after_tokens":23740,"summary":"SECRET CHECKPOINT SUMMARY"}`,
+		`{"type":"compaction","session_id":%q,"checkpoint_id":"cp-1","timestamp":%q,"trigger":"threshold","cause":"mid_task","strategy":"continuation","estimated_input":{"before_tokens":324380,"after_tokens":23740,"basis":"measured_usage"},"retained":[{"type":"message"},{"type":"message"}],"summary":"SECRET CHECKPOINT SUMMARY"}`,
 		sessionID, targetTime.Add(-100*time.Millisecond).Format(time.RFC3339Nano),
 	)
 	lines := []string{

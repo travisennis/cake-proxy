@@ -99,7 +99,7 @@ func TestFindNearestCommittedCheckpoint(t *testing.T) {
 func TestFindFallsBackToCompactionRecordWithoutEnd(t *testing.T) {
 	sessionID := "session-1"
 	at := time.Date(2026, 12, 28, 19, 36, 21, 0, time.UTC)
-	compaction := `{"type":"compaction","session_id":"session-1","checkpoint_id":"cp-1","timestamp":"` + at.Add(-90*time.Millisecond).Format(time.RFC3339Nano) + `","trigger":"threshold","cause":"mid_task","strategy":"continuation","retired_count":10,"retained_count":1,"estimated_before_tokens":1000,"estimated_after_tokens":200,"summary":"SECRET"}`
+	compaction := `{"type":"compaction","session_id":"session-1","checkpoint_id":"cp-1","timestamp":"` + at.Add(-90*time.Millisecond).Format(time.RFC3339Nano) + `","trigger":"threshold","cause":"mid_task","strategy":"continuation","estimated_input":{"before_tokens":1000,"after_tokens":200,"basis":"measured_usage"},"retained":[{"type":"message"},{"type":"message"}],"summary":"SECRET"}`
 	path := writeTranscript(t, compaction)
 	checkpoint, err := Find(path, sessionID, at)
 	if err != nil {
@@ -107,6 +107,16 @@ func TestFindFallsBackToCompactionRecordWithoutEnd(t *testing.T) {
 	}
 	if checkpoint.CheckpointID != "cp-1" || checkpoint.Line != 1 {
 		t.Fatalf("checkpoint = %#v", checkpoint)
+	}
+	if checkpoint.RetiredCount != nil {
+		t.Fatalf("fallback retired count = %v, want unknown", *checkpoint.RetiredCount)
+	}
+	if checkpoint.RetainedCount == nil || *checkpoint.RetainedCount != 2 {
+		t.Fatalf("fallback retained count = %#v", checkpoint.RetainedCount)
+	}
+	if checkpoint.EstimatedBeforeTokens == nil || *checkpoint.EstimatedBeforeTokens != 1000 ||
+		checkpoint.EstimatedAfterTokens == nil || *checkpoint.EstimatedAfterTokens != 200 {
+		t.Fatalf("fallback estimated tokens = %#v", checkpoint)
 	}
 
 	withEnd := writeTranscript(t, compaction, compactionEndLine(sessionID, "cp-1", at.Add(-80*time.Millisecond), "committed"))

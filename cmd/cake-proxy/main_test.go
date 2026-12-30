@@ -85,6 +85,7 @@ func TestUsageMentionsUpstreamCAFile(t *testing.T) {
 		"never reaches the upstream",
 		"record is marked request",
 		"start record visible as interrupted",
+		"$XDG_DATA_HOME/cake-proxy",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("usage missing %q:\n%s", want, out.String())
@@ -105,6 +106,7 @@ func TestUsageMentionsExplain(t *testing.T) {
 		"-baseline <id>",
 		"-session-file <path>",
 		"-json",
+		"$XDG_DATA_HOME/cake-proxy",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("usage missing %q:\n%s", want, out.String())
