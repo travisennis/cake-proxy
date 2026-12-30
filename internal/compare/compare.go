@@ -183,7 +183,11 @@ func Build(current capture.Exchange, earlier []capture.Exchange, baselineID stri
 
 	result.Prompt = comparePrompt(current, *baseline)
 	if !result.Prompt.Complete {
-		result.Notes = append(result.Notes, "The request body is missing or not a JSON object for one of the exchanges; prompt evidence is incomplete.")
+		if reason := PromptIncompleteReason(current, *baseline); reason != "" {
+			result.Notes = append(result.Notes, "Prompt evidence is incomplete: "+reason+".")
+		} else {
+			result.Notes = append(result.Notes, "The request body is missing, truncated, or not a JSON object for one of the exchanges; prompt evidence is incomplete.")
+		}
 	}
 	result.Cache = compareCache(current, *baseline, result.Prompt)
 	return result, nil
@@ -270,7 +274,7 @@ func comparePrompt(current, baseline capture.Exchange) Prompt {
 }
 
 func parseStructure(exchange capture.Exchange) (structure, bool) {
-	if len(exchange.RequestBody.JSON) == 0 {
+	if exchange.RequestBodyTruncated || len(exchange.RequestBody.JSON) == 0 {
 		return structure{}, false
 	}
 	root, ok := decode(exchange.RequestBody.JSON)

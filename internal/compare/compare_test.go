@@ -140,6 +140,32 @@ func TestBuildRejectsIneligibleBaseline(t *testing.T) {
 	}
 }
 
+func TestBuildTruncatedRequestEvidenceIsIncomplete(t *testing.T) {
+	baseline := testExchange(
+		"baseline", 1, openai.APIChatCompletions, "m", "https://api.test/v1/chat/completions",
+		"session", `{"model":"m","messages":[]}`, usage(100, 40),
+	)
+	current := testExchange(
+		"current", 5, openai.APIChatCompletions, "m", "https://api.test/v1/chat/completions",
+		"session", `{"model":"m","messages":[]}`, usage(100, 0),
+	)
+	current.RequestBodyTruncated = true
+
+	result, err := Build(current, []capture.Exchange{baseline}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Prompt.Complete || result.Prompt.Identical {
+		t.Fatalf("prompt = %#v", result.Prompt)
+	}
+	if len(result.Notes) == 0 || !strings.Contains(result.Notes[0], "truncated") {
+		t.Fatalf("notes = %v", result.Notes)
+	}
+	if !result.Cache.Drop || !strings.Contains(result.Cache.Explanation, "incomplete") {
+		t.Fatalf("cache = %#v", result.Cache)
+	}
+}
+
 func TestBuildIdentifiesChangedInstruction(t *testing.T) {
 	current := testExchange(
 		"current", 5, openai.APIChatCompletions, "m", "https://api.test/v1/chat/completions",
