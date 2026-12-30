@@ -63,6 +63,9 @@ func TestResolveLimits(t *testing.T) {
 		{body: 0},
 		{body: 1, request: -1},
 		{body: 1, capture: -1},
+		{body: 1 << 50},
+		{body: 1, request: 1 << 50},
+		{body: 1, capture: 1 << 50},
 	} {
 		if _, _, err := resolveLimits(tc.body, tc.request, tc.capture); err == nil {
 			t.Errorf("resolveLimits(%d, %d, %d) accepted invalid limits", tc.body, tc.request, tc.capture)

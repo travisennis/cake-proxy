@@ -234,8 +234,12 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 // the compatibility value, so an existing invocation rejects and captures at
 // the same size it did before the split.
 func resolveLimits(bodyMB, requestMB, captureMB int64) (int64, int64, error) {
+	const maxMiB = (1<<63 - 1) >> 20
 	if bodyMB <= 0 {
 		return 0, 0, errors.New("-max-body-mb must be positive")
+	}
+	if bodyMB > maxMiB {
+		return 0, 0, fmt.Errorf("-max-body-mb must be at most %d", int64(maxMiB))
 	}
 	if requestMB < 0 {
 		return 0, 0, errors.New("-max-request-mb must be zero or positive")
@@ -248,6 +252,12 @@ func resolveLimits(bodyMB, requestMB, captureMB int64) (int64, int64, error) {
 	}
 	if captureMB == 0 {
 		captureMB = bodyMB
+	}
+	if requestMB > maxMiB {
+		return 0, 0, fmt.Errorf("-max-request-mb must be at most %d", int64(maxMiB))
+	}
+	if captureMB > maxMiB {
+		return 0, 0, fmt.Errorf("-max-capture-mb must be at most %d", int64(maxMiB))
 	}
 	return requestMB << 20, captureMB << 20, nil
 }
