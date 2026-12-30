@@ -890,6 +890,25 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
+func TestIsEventStream(t *testing.T) {
+	cases := []struct {
+		value string
+		want  bool
+	}{
+		{"text/event-stream", true},
+		{"TEXT/EVENT-STREAM; charset=utf-8", true},
+		{"text/event-stream;", true},
+		{"text/event-streamish", false},
+		{"application/json", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isEventStream(tc.value); got != tc.want {
+			t.Errorf("isEventStream(%q) = %v, want %v", tc.value, got, tc.want)
+		}
+	}
+}
+
 func TestOpenCodeHost(t *testing.T) {
 	cases := map[string]bool{
 		"opencode.ai":      true,

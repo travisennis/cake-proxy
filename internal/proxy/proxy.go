@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/textproto"
@@ -272,7 +273,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	headersAfter := p.now().Sub(start)
 	contentType := response.Header.Get("Content-Type")
-	isSSE := strings.HasPrefix(strings.ToLower(contentType), "text/event-stream")
+	isSSE := isEventStream(contentType)
 	copyResponseHeaders(w.Header(), response.Header, isSSE)
 	w.Header().Set("X-Cake-Proxy-Exchange", exchangeID)
 	w.WriteHeader(response.StatusCode)
@@ -782,6 +783,19 @@ func looksLikeSSE(raw []byte) bool {
 		return len(rest) > 0 && (rest[0] == ':' || rest[0] == '\n' || rest[0] == '\r')
 	}
 	return false
+}
+
+// isEventStream reports whether a Content-Type names an SSE media type. It
+// parses the media type so case and parameters are accepted while a lookalike
+// such as text/event-streamish is not. Malformed headers that still begin with
+// the SSE type fall back to a prefix check.
+func isEventStream(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		trimmed := strings.ToLower(strings.TrimSpace(contentType))
+		return trimmed == "text/event-stream" || strings.HasPrefix(trimmed, "text/event-stream;")
+	}
+	return strings.EqualFold(mediaType, "text/event-stream")
 }
 
 func isOpenCodeHost(host string) bool {
