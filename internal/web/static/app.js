@@ -426,10 +426,15 @@ function statusInfo(record) {
       ? { cls: statusClass(record.status), text: String(record.status) }
       : { cls: 'warn', text: 'canceled' };
   }
-  if (record.state === 'error' || record.state === 'interrupted') {
+  if (record.state === 'error') {
     return record.status
       ? { cls: statusClass(record.status), text: String(record.status) }
       : { cls: 'bad', text: 'error' };
+  }
+  if (record.state === 'interrupted') {
+    return record.status
+      ? { cls: statusClass(record.status), text: String(record.status) }
+      : { cls: 'warn', text: 'interrupted' };
   }
   const code = record.status;
   if (!code) return { cls: '', text: '—' };
