@@ -63,8 +63,9 @@ just install
 ## Workflow
 
 - Conventional Commits; `just hooks` installs the commit-msg hook.
-- `ahm` owns the backlog (`.ahm/config.json`; task records live in the
-  user-level store). Do not keep a `TODO.md`; future work belongs in ahm tasks.
+- `ahm` owns the backlog when it is installed (`.ahm/config.json`; task records
+  live in the user-level store); never require it for builds, tests, or CI. Do
+  not keep a `TODO.md`; future work belongs in ahm tasks.
 - Keep `README.md`, `docs/design.md`, and the CLI usage text (`usage` and
   `explainUsage`) in sync when flags, endpoints, the record shape,
   comparison/explain output, or guarantees change.
