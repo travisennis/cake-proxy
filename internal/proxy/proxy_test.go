@@ -898,7 +898,10 @@ func TestIsEventStream(t *testing.T) {
 		{"text/event-stream", true},
 		{"TEXT/EVENT-STREAM; charset=utf-8", true},
 		{"text/event-stream;", true},
+		{"text/event-stream ; bad", true},
+		{"text/event-stream; bad", true},
 		{"text/event-streamish", false},
+		{"text/event-streamish; bad", false},
 		{"application/json", false},
 		{"", false},
 	}

@@ -804,15 +804,22 @@ func looksLikeSSE(raw []byte) bool {
 
 // isEventStream reports whether a Content-Type names an SSE media type. It
 // parses the media type so case and parameters are accepted while a lookalike
-// such as text/event-streamish is not. Malformed headers that still begin with
-// the SSE type fall back to a prefix check.
+// such as text/event-streamish is not. ParseMediaType can return the media
+// type together with a parameter error; use it when present and fall back to a
+// prefix check only when no media type could be parsed.
 func isEventStream(contentType string) bool {
 	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		trimmed := strings.ToLower(strings.TrimSpace(contentType))
-		return trimmed == "text/event-stream" || strings.HasPrefix(trimmed, "text/event-stream;")
+	if mediaType != "" {
+		return strings.EqualFold(mediaType, "text/event-stream")
 	}
-	return strings.EqualFold(mediaType, "text/event-stream")
+	if err == nil {
+		return false
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(contentType))
+	if i := strings.IndexByte(trimmed, ';'); i >= 0 {
+		trimmed = strings.TrimSpace(trimmed[:i])
+	}
+	return trimmed == "text/event-stream"
 }
 
 func isOpenCodeHost(host string) bool {
