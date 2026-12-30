@@ -1192,13 +1192,24 @@ function chatStreamNodes(events) {
 function responsesStreamNodes(events) {
   const items = [];
   let text = '';
+  let sawTextDelta = false;
   for (const event of events) {
     const data = event.data;
     if (!data || typeof data !== 'object') continue;
-    if (event.name === 'response.output_text.delta' && typeof data.delta === 'string') {
+    const type = event.name || data.type || '';
+    if (type === 'response.output_text.delta' && typeof data.delta === 'string') {
       text += data.delta;
-    }
-    if (event.name === 'response.output_item.done' && data.item) {
+      sawTextDelta = true;
+    } else if (type === 'response.refusal.delta' && typeof data.delta === 'string') {
+      text += data.delta;
+      sawTextDelta = true;
+    } else if (
+      type === 'response.output_text.done' &&
+      !sawTextDelta &&
+      typeof data.text === 'string'
+    ) {
+      text = data.text;
+    } else if (type === 'response.output_item.done' && data.item) {
       items.push(data.item);
     }
   }

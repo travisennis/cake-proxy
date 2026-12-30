@@ -85,6 +85,9 @@ func TestIndexAndAssets(t *testing.T) {
 	if !strings.Contains(body, "/events?cursor=") || !strings.Contains(body, "mergeLive") {
 		t.Fatal("inspector does not poll incremental events")
 	}
+	if !strings.Contains(body, "response.refusal.delta") || !strings.Contains(body, "response.output_text.done") {
+		t.Fatal("inspector does not render Responses refusal or done text events")
+	}
 	if !strings.Contains(body, "text: 'interrupted'") {
 		t.Fatal("inspector does not label interrupted exchanges")
 	}
