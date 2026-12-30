@@ -171,7 +171,8 @@ just test-race
 just build
 just install     # go install into GOBIN
 ```
-The source layout, request flow, stream handling, record schema, and test map are in [`docs/design.md`](docs/design.md); the `justfile` and [`AGENTS.md`](AGENTS.md) are the build and workflow authorities.
+CI runs `just ci` and `just test-race` on pushes and pull requests. The source
+layout, request flow, stream handling, record schema, and test map are in [`docs/design.md`](docs/design.md); the `justfile` and [`AGENTS.md`](AGENTS.md) are the build and workflow authorities.
 
 ## Docs
 

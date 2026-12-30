@@ -59,9 +59,12 @@ way.
    configured header. `Authorization` is always removed first; an
    `Authorization` replacement is prefixed with `Bearer `, other headers get
    the raw value.
-7. The upstream response status and headers are copied back. SSE responses
-   have `Content-Length` removed. Status and headers are recorded as soon as
-   they arrive so the inspector can show an in-flight response.
+7. The upstream response status and headers are copied back. A `Content-Type`
+   whose parsed media type is `text/event-stream` marks an SSE response; case
+   and parameters are accepted while a lookalike such as
+   `text/event-streamish` is not. SSE responses have `Content-Length` removed.
+   Status and headers are recorded as soon as they arrive so the inspector can
+   show an in-flight response.
 8. Bytes are relayed as they arrive. A body that is not labeled SSE is copied
    immediately while a bounded 64 KiB prefix is inspected; a leading comment or
    SSE field switches to live parsing without waiting for EOF. SSE chunks are
@@ -116,8 +119,10 @@ flag because it would have no effect.
 The relay loop is deliberately simple: `Read` → append to the bounded capture
 buffer → feed the SSE parser when the body is known to be a stream → `Write` →
 `Flush` while the body is streaming or still undecided. Client write errors stop
-the relay and mark the record `canceled`. A response relayed through upstream
-EOF stays `complete` even when the client closes the connection right after
+the relay and mark the record `canceled`. A client cancellation while the
+request body is read or while waiting for upstream response headers also marks
+the record `canceled` with status 499. A response relayed through upstream EOF
+stays `complete` even when the client closes the connection right after
 reading it; that close cancels the request context, but `canceled` means the
 relay stopped before the response was delivered. A read error after the status
 is sent is recorded but cannot change the response.
@@ -129,7 +134,9 @@ the live parser, even when the field is split across reads. Bytes already sent
 are replayed into the parser, so the inspector sees the first event while the
 upstream is still paused. If the prefix cannot be decided before the 64 KiB
 limit, the existing captured-body fallback still recognizes SSE at EOF. A JSON
-body or JSON error body stays a non-stream record.
+body or JSON error body stays a non-stream record. The parser removes one
+leading UTF-8 BOM before the first field, including when the BOM is split
+across reads.
 
 Every parsed event reaches an incremental analyzer before retention, so the
 final model, usage, finish reason, and output text are recorded even after the
@@ -174,11 +181,21 @@ always wins, so no token is counted twice. The inspector shows cached / input
 and a percentage when input is positive. A reported cache zero stays `0`, while
 an omitted count shows `unreported`.
 
+Output and finish summaries are best effort and cover both APIs. Assistant
+refusals are part of `output_text` for Chat Completions bodies and deltas. A
+Responses stream whose events omit the SSE `event` name takes the event type
+from the payload's `type` field. When a Responses stream carries no text
+deltas, a terminal `response.completed`, `response.incomplete`, or
+`response.failed` payload supplies output text from its message items or
+`output_text` field; a non-stream Responses body uses `output_text` when no
+output message text is present.
+
 ## Comparing related turns
 
 A comparison is read-time only. It never changes a record. `internal/compare`
-filters earlier exchanges to the same upstream origin, API, and exact model,
-and orders them newest first. `x-opencode-session`, `Openai-Session-Id`,
+filters earlier exchanges to the same upstream origin (scheme, hostname, and
+effective port, so an explicit default port matches its bare form), API, and
+exact model, and orders them newest first. `x-opencode-session`, `Openai-Session-Id`,
 `X-Openai-Session`, `X-Session-Id`, and `Session-Id` are recognized as explicit
 session identities. If the current request has one, the latest earlier complete
 exchange with the same identity is selected automatically. Otherwise the
@@ -192,8 +209,8 @@ Chat `messages` or Responses `input` items. A Responses string input is treated
 as one user message. JSON object key order and insignificant whitespace do not
 count as changes. Each changed sequence reports the first differing index, the
 baseline and current item previews, and whether the turn is append-only or the
-same tools are reordered. Missing or non-JSON request bodies mark the prompt
-evidence incomplete rather than inventing a diff.
+same tools are reordered. Missing, truncated, or non-JSON request bodies mark
+the prompt evidence incomplete rather than inventing a diff.
 
 Cache comparison uses the same optional presence rules as the record. Both
 sides must report a cache count before a drop can be claimed. A lower current
@@ -222,6 +239,7 @@ compaction metadata from a Cake session transcript.
   Without `-baseline`, selection follows `compare.Build` exactly: the latest
   earlier complete exchange from the same explicit session header, or no
   baseline when no session header matches. The CLI never guesses or prompts.
+  Flags may appear before or after the target; `--` ends flag parsing.
 - **Read-only.** `internal/capture` exposes read-only record loaders that share
   decoding with the store but never create directories, prune beyond `keep`, or
   write. `explain` never starts the server, binds a listener, or uses the
@@ -246,7 +264,7 @@ compaction metadata from a Cake session transcript.
   `$CAKE_DATA_DIR/sessions/<session>.jsonl`, then
   `~/.local/share/cake/sessions/<session>.jsonl`; a session id used as a
   filename must be a single safe path element. An isolated read-only reader
-  skips malformed lines and records for other sessions, prefers the nearest
+  skips malformed, oversized, and other-session lines, prefers the nearest
   committed `compaction_end` at or before the exchange start, and falls back to
   a `compaction` record with a checkpoint id only when no end record exists.
   Only metadata is decoded (path:line, timestamp, checkpoint id, trigger, cause,
@@ -294,7 +312,8 @@ loaded as `interrupted`. The top-level fields:
 `GET /api/exchanges/{id}/comparison` returns the related-turn comparison;
 `?baseline=<id>` selects an eligible earlier exchange explicitly.
 `DELETE /api/exchanges` clears memory and disk. `GET /api/config` describes the
-running instance.
+running instance. `GET /healthz` returns `{"ok":true}` for a local liveness
+probe.
 
 The live projection carries `cursor`, the retained event count after this read;
 `events`, only the retained events at or after the requested cursor; and the
@@ -316,9 +335,10 @@ The default data root is `$XDG_DATA_HOME/cake-proxy`, else
 Files are written atomically with mode `0600` into a `0700` directory. The
 newest `-keep` finished exchanges are retained (`0` keeps all, default 200).
 In-flight start records are never pruned. A start record left `in_flight` by a
-crash is loaded as `interrupted` and kept until retention removes it. A clear
-removes the in-memory and on-disk records; a request that finishes after a
-clear does not recreate its record.
+crash is loaded as `interrupted` and kept until retention removes it. If two
+files decode to the same record id, the newest by `started_at` is kept and the
+duplicate is logged and skipped. A clear removes the in-memory and on-disk
+records; a request that finishes after a clear does not recreate its record.
 
 Event capture stops at 20,000 events, 32 MiB of retained event payload, or a
 1 MiB single frame. Body capture stops at `-max-capture-mb`. Omitted events
@@ -347,8 +367,10 @@ responses. The comparison tab shows the selected baseline, a baseline picker,
 separate current and baseline cache usage, and the first difference in each
 changed prompt section. A baseline link opens that earlier exchange. All
 provider content is rendered with `textContent`, never as HTML, under a
-same-origin CSP. Tab selection, scroll position, and open event rows are
-preserved across refreshes.
+same-origin CSP. Only regular embedded assets are served; directory or missing
+asset requests return 404. Interrupted records are labelled as such in the
+list. Tab selection, scroll position, and open event rows are preserved across
+refreshes.
 
 A loopback listener rejects `Host` headers that do not name a loopback host.
 That blocks a DNS-rebinding page from reading stored prompts through the
@@ -370,26 +392,29 @@ authentication, so it is only appropriate on a trusted network.
 ## Testing
 
 - `internal/sse`: chunk boundaries, CRLF, multi-line data, comments, flush,
-  and omitting an oversized frame through its event boundary.
+  leading UTF-8 BOM stripping across chunks, and omitting an oversized frame
+  through its event boundary.
 - `internal/openai`: sample bodies and event sequences for both APIs, plus the
-  bounded incremental stream summary, meaningful-output detection, terminal
+  bounded incremental stream summary, refusal output text, payload-type event
+  names, terminal output recovery, meaningful-output detection, terminal
   signal names, cache presence, DeepSeek hit/miss derivation, and cache
   precedence for overlapping representations.
 - `internal/compare`: session-aware baseline selection, upstream/API/model
-  filtering, changed instructions, reordered tools, append-only turns,
-  incomplete request evidence, cache drops with unknown or possible causes,
-  prefix byte quantification, token estimates, truncated/non-JSON/missing
-  evidence, and usage presence helpers.
+  filtering, default-port origin matching, changed instructions, reordered
+  tools, append-only turns, incomplete request evidence, truncated evidence
+  notes, cache drops with unknown or possible causes, prefix byte
+  quantification, token estimates, truncated/non-JSON/missing evidence, UTF-8
+  preview truncation, and usage presence helpers.
 - `internal/capture`: lifecycle, start-record persistence and atomic
-  replacement, interrupted recovery, retained interrupted records, clear during
-  a request, memory-only mode, permissions, redaction, omitted-event counts,
-  live response/timing fields, cursor-clamped projections, completion at the
-  event cap, cache presence through a reload including legacy records, and
-  read-only record loaders shared with store decoding without creating or
-  pruning files.
+  replacement, interrupted recovery, retained interrupted records, duplicate-id
+  load deduplication, clear during a request, memory-only mode, permissions,
+  redaction, omitted-event counts, live response/timing fields, cursor-clamped
+  projections, completion at the event cap, cache presence through a reload
+  including legacy records, and read-only record loaders shared with store
+  decoding without creating or pruning files.
 - `internal/cakesession`: nearest committed checkpoint at or before the
-  exchange, compaction-record fallback, malformed lines, session filtering,
-  missing files, and read-only access.
+  exchange, compaction-record fallback, malformed and oversized lines,
+  session filtering, missing files, and read-only access.
 - `internal/explain`: a post-compaction miss fixture (messages[4], 8,960 cached
   vs ~9,170 estimated prefix tokens), text and JSON evidence, explicit
   zero/unreported/zero input, incomplete and truncated bodies, path-target and
@@ -402,7 +427,8 @@ authentication, so it is only appropriate on a trusted network.
   from a split prefix and a leading heartbeat, a two-turn session where the
   second stream exceeds the event cap and still reports terminal usage and a
   changed first instruction, tool-delta timing, terminal
-  detection, ordinary JSON and JSON errors, client cancellation, error
+  detection, ordinary JSON and JSON errors, client cancellation (including
+  before upstream headers), SSE media type parsing, error
   pass-through, independent request admission and capture limits, local 413
   recording without an upstream call, intact forwarding with a truncated
   request capture, redirect pass-through, query redaction, malformed-query
@@ -411,8 +437,10 @@ authentication, so it is only appropriate on a trusted network.
   terminal event, private-CA trust, default rejection of a self-signed
   upstream, hostname mismatch, unrelated-root rejection, and invalid CA-file
   startup errors.
-- `internal/web`: index/assets, config, list/detail, incremental live events
+- `internal/web`: index/assets, asset directory rejection, config, list/detail, incremental live events
   (initial, suffix, repeated, past-end, invalid, missing, and completion after
-  omission), comparison selection and cache evidence, clear, 404.
-- `cmd/cake-proxy`: listen validation, public base formatting, usage text
-  including `explain`, explain flag wiring, and Cake sessions-dir resolution.
+  omission), interrupted labels, Responses stream text, comparison selection
+  and cache evidence, clear, 404.
+- `cmd/cake-proxy`: listen validation, provider hostname matching, size-limit
+  overflow rejection, public base formatting, usage text including `explain`,
+  explain flag wiring and ordering, and Cake sessions-dir resolution.
