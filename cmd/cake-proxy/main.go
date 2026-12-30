@@ -345,12 +345,19 @@ func printStartup(listen, upstream, dataDir string, keep int, keyEnv, keyHeader,
 }
 
 // providerForUpstream suggests the provider strategy cake would have inferred
-// from the real base URL; pointing cake at the proxy hides that signal.
+// from the real base URL; pointing cake at the proxy hides that signal. Match
+// the parsed hostname rather than the raw URL so a path or query cannot spoof a
+// provider and a hostname is matched case-insensitively.
 func providerForUpstream(upstream string) string {
+	parsed, err := url.Parse(upstream)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(parsed.Hostname())
 	switch {
-	case strings.Contains(upstream, "opencode.ai"):
+	case host == "opencode.ai" || strings.HasSuffix(host, ".opencode.ai"):
 		return "opencode"
-	case strings.Contains(upstream, "openrouter.ai"):
+	case host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai"):
 		return "openrouter"
 	default:
 		return ""

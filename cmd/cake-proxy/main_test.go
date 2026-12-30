@@ -205,9 +205,15 @@ func TestPublicBase(t *testing.T) {
 
 func TestProviderForUpstream(t *testing.T) {
 	cases := map[string]string{
-		"https://opencode.ai/inference/go/openai/v1": "opencode",
-		"https://openrouter.ai/api/v1":               "openrouter",
-		"https://api.example.test/v1":                "",
+		"https://opencode.ai/inference/go/openai/v1":   "opencode",
+		"https://OPENCODE.AI/inference/go/openai/v1":   "opencode",
+		"https://api.opencode.ai/v1":                   "opencode",
+		"https://openrouter.ai/api/v1":                 "openrouter",
+		"https://api.openrouter.ai/api/v1":             "openrouter",
+		"https://api.example.test/v1":                  "",
+		"https://evil.example/opencode.ai/v1":          "",
+		"https://openrouter.ai.evil.example/api/v1":    "",
+		"https://api.example.test/v1?host=opencode.ai": "",
 	}
 	for upstream, want := range cases {
 		if got := providerForUpstream(upstream); got != want {
