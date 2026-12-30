@@ -168,12 +168,41 @@ func TestRunExplainFlagWiring(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
+	if code := runExplain([]string{"target", "-data-dir", root, "-json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("flags after target exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"exchange_id": "target"`) {
+		t.Fatalf("flags after target JSON = %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
 	targetPath := filepath.Join(exchanges, "target.json")
 	if code := runExplain([]string{"-data-dir", root, targetPath}, &stdout, &stderr); code != 1 {
 		t.Fatalf("path target with data dir exit code = %d, stderr = %s", code, stderr.String())
 	}
 	if !strings.Contains(stderr.String(), "-data-dir cannot be combined with a record path target") {
 		t.Fatalf("path target stderr = %s", stderr.String())
+	}
+}
+
+func TestReorderExplainArgs(t *testing.T) {
+	cases := []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"target", "-json"}, []string{"-json", "target"}},
+		{[]string{"target", "-baseline", "base", "-json"}, []string{"-baseline", "base", "-json", "target"}},
+		{[]string{"-data-dir=root", "target"}, []string{"-data-dir=root", "target"}},
+		{[]string{"target", "--json", "-session-file", "s.jsonl"}, []string{"--json", "-session-file", "s.jsonl", "target"}},
+		{[]string{"-json", "--", "-target"}, []string{"-json", "--", "-target"}},
+		{[]string{"target", "-unknown", "value"}, []string{"-unknown", "target", "value"}},
+	}
+	for _, tc := range cases {
+		got := reorderExplainArgs(tc.args)
+		if strings.Join(got, " ") != strings.Join(tc.want, " ") {
+			t.Errorf("reorderExplainArgs(%q) = %q, want %q", tc.args, got, tc.want)
+		}
 	}
 }
 

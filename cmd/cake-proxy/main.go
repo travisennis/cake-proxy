@@ -192,7 +192,7 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 	baseline := flags.String("baseline", "", "eligible earlier exchange id to compare against")
 	sessionFile := flags.String("session-file", "", "Cake session transcript JSONL file")
 	jsonOut := flags.Bool("json", false, "emit one JSON document instead of text")
-	if err := flags.Parse(args); err != nil {
+	if err := flags.Parse(reorderExplainArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -227,6 +227,43 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// reorderExplainArgs moves flags ahead of positional arguments so explain
+// accepts flags on either side of the exchange target, as its usage and the
+// README examples show. Unknown flags stay in flag position so Parse reports
+// them, and a "--" terminator keeps any following target literal.
+func reorderExplainArgs(args []string) []string {
+	valueFlags := map[string]bool{
+		"data-dir":     true,
+		"baseline":     true,
+		"session-file": true,
+	}
+	var flags, positional []string
+	sawTerminator := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			sawTerminator = true
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			trimmed := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+			name, _, hasValue := strings.Cut(trimmed, "=")
+			if valueFlags[name] && !hasValue && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		positional = append(positional, arg)
+	}
+	if sawTerminator {
+		flags = append(flags, "--")
+	}
+	return append(flags, positional...)
 }
 
 // resolveLimits maps the compatibility -max-body-mb flag and the independent
@@ -493,6 +530,9 @@ func explainUsage(out io.Writer) {
 
 Usage:
   cake-proxy explain <id-or-path> [flags]
+
+Flags may appear before or after the target; a "--" terminator ends flag
+parsing so a target or value starting with a dash stays literal.
 
 Prints the visible prefix diff against an eligible baseline, cache-token
 arithmetic with a labeled unchanged-prefix estimate, and optional committed

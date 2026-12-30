@@ -84,7 +84,8 @@ cake-proxy explain path/to/<id>.json --baseline <earlier-id> --json
 It prints the visible prefix diff against an eligible baseline, cache-token
 arithmetic with a clearly labeled unchanged-prefix token estimate, and the
 nearest committed Cake compaction checkpoint when the session transcript is
-available. The command is read-only: it never creates, writes, or prunes files,
+available. Flags may appear before or after the target. The command is
+read-only: it never creates, writes, or prunes files,
 binds a listener, calls the network, or requires Cake to be installed. A
 missing transcript or checkpoint degrades to `compaction: unavailable`.
 
