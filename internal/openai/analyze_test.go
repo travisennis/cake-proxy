@@ -141,6 +141,28 @@ func TestAnalyzeResponsesEvents(t *testing.T) {
 	}
 }
 
+func TestAnalyzeResponsesEventsFromDataTypes(t *testing.T) {
+	events := []capture.Event{
+		{Data: map[string]any{"type": "response.created", "response": map[string]any{"model": "gpt-5"}}},
+		{Data: map[string]any{"type": "response.output_text.delta", "delta": "Hi"}},
+		{Data: map[string]any{"type": "response.completed", "response": map[string]any{
+			"model":  "gpt-5",
+			"status": "completed",
+			"usage": map[string]any{
+				"input_tokens":  float64(3),
+				"output_tokens": float64(1),
+			},
+		}}},
+	}
+	analysis := Analyze(APIResponses, capture.Body{}, events)
+	if analysis.Model != "gpt-5" || analysis.OutputText != "Hi" || analysis.FinishReason != "completed" {
+		t.Fatalf("analysis = %#v", analysis)
+	}
+	if analysis.Usage == nil || countValue(analysis.Usage.InputTokens) != 3 || countValue(analysis.Usage.OutputTokens) != 1 {
+		t.Fatalf("usage = %#v", analysis.Usage)
+	}
+}
+
 func TestAnalyzeCacheUsagePresence(t *testing.T) {
 	type cacheCase struct {
 		name   string

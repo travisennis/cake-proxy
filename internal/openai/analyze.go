@@ -154,7 +154,11 @@ func (a *StreamAnalyzer) Observe(event capture.Event) bool {
 	case APIChatCompletions:
 		return a.observeChat(data)
 	case APIResponses:
-		return a.observeResponses(event.Name, data)
+		name := event.Name
+		if name == "" {
+			name = str(data["type"])
+		}
+		return a.observeResponses(name, data)
 	}
 	return false
 }
