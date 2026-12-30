@@ -79,6 +79,9 @@ func analyzeChatBody(raw json.RawMessage) Analysis {
 		if message := asMap(choice["message"]); message != nil {
 			var text textAccumulator
 			appendContent(&text, message["content"])
+			if refusal := str(message["refusal"]); refusal != "" {
+				text.WriteString(refusal)
+			}
 			analysis.OutputText = text.String()
 		}
 	}
@@ -201,6 +204,9 @@ func (a *StreamAnalyzer) observeChat(data map[string]any) bool {
 				meaningful = true
 			}
 			appendContent(&a.chatText, delta["content"])
+			if refusal := str(delta["refusal"]); refusal != "" {
+				a.chatText.WriteString(refusal)
+			}
 		}
 	}
 	return meaningful
@@ -305,7 +311,8 @@ func hasContent(content any) bool {
 		return value != ""
 	case []any:
 		for _, rawPart := range value {
-			if str(asMap(rawPart)["text"]) != "" {
+			part := asMap(rawPart)
+			if str(part["text"]) != "" || str(part["refusal"]) != "" {
 				return true
 			}
 		}
@@ -337,6 +344,9 @@ func appendContent(text *textAccumulator, content any) {
 			}
 			if partText := str(part["text"]); partText != "" {
 				text.WriteString(partText)
+			}
+			if refusal := str(part["refusal"]); refusal != "" {
+				text.WriteString(refusal)
 			}
 		}
 	}

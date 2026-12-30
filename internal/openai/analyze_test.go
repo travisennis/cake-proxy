@@ -163,6 +163,29 @@ func TestAnalyzeResponsesEventsFromDataTypes(t *testing.T) {
 	}
 }
 
+func TestAnalyzeChatRefusalOutputText(t *testing.T) {
+	body := capture.FromBytes([]byte(`{
+		"choices": [{"message": {"role": "assistant", "content": null, "refusal": "I cannot help with that."}, "finish_reason": "stop"}]
+	}`))
+	analysis := Analyze(APIChatCompletions, body, nil)
+	if analysis.OutputText != "I cannot help with that." {
+		t.Fatalf("refusal body output = %q", analysis.OutputText)
+	}
+
+	stream := NewStreamAnalyzer(APIChatCompletions)
+	meaningful := stream.Observe(capture.Event{Data: map[string]any{
+		"choices": []any{map[string]any{
+			"delta": map[string]any{"refusal": "No."},
+		}},
+	}})
+	if !meaningful {
+		t.Fatal("chat refusal delta was not meaningful")
+	}
+	if got := stream.Analysis().OutputText; got != "No." {
+		t.Fatalf("refusal stream output = %q", got)
+	}
+}
+
 func TestAnalyzeCacheUsagePresence(t *testing.T) {
 	type cacheCase struct {
 		name   string
