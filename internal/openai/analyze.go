@@ -232,6 +232,10 @@ func (a *StreamAnalyzer) observeResponses(name string, data map[string]any) bool
 		if errorObject := asMap(response["error"]); errorObject != nil && str(errorObject["message"]) != "" {
 			a.finishReason = "failed"
 		}
+		if (name == "response.completed" || name == "response.incomplete" || name == "response.failed") &&
+			a.recoverResponsesOutput(response) {
+			return true
+		}
 	case "response.output_text.delta":
 		if delta := str(data["delta"]); delta != "" {
 			a.responsesText.WriteString(delta)
@@ -283,17 +287,34 @@ func analyzeResponsesBody(raw json.RawMessage) Analysis {
 		Usage: responsesUsage(obj["usage"]),
 	}
 	analysis.FinishReason = responseStatus(obj)
-	if len(asSlice(obj["output"])) > 0 {
-		var text textAccumulator
-		for _, item := range asSlice(obj["output"]) {
-			appendResponseItem(&text, item)
-		}
-		analysis.OutputText = text.String()
+	var text textAccumulator
+	for _, item := range asSlice(obj["output"]) {
+		appendResponseItem(&text, item)
+	}
+	analysis.OutputText = text.String()
+	if analysis.OutputText == "" {
+		analysis.OutputText = str(obj["output_text"])
 	}
 	if errorObject := asMap(obj["error"]); errorObject != nil && str(errorObject["message"]) != "" {
 		analysis.FinishReason = "failed"
 	}
 	return analysis
+}
+
+// recoverResponsesOutput extracts visible message text from a terminal
+// response payload when no text deltas or completed output items arrived.
+// Some compatible providers send the full output only on response.completed.
+func (a *StreamAnalyzer) recoverResponsesOutput(response map[string]any) bool {
+	if a.sawDelta || a.responsesFallback.Len() > 0 {
+		return false
+	}
+	for _, item := range asSlice(response["output"]) {
+		appendResponseItem(&a.responsesFallback, item)
+	}
+	if a.responsesFallback.Len() == 0 {
+		a.responsesFallback.WriteString(str(response["output_text"]))
+	}
+	return a.responsesFallback.Len() > 0
 }
 
 func responseStatus(obj map[string]any) string {
@@ -514,6 +535,8 @@ func integerPtr(value any) *int64 {
 type textAccumulator struct {
 	builder strings.Builder
 }
+
+func (t *textAccumulator) Len() int { return t.builder.Len() }
 
 func (t *textAccumulator) WriteString(text string) {
 	remaining := outputTextLimit + 4 - t.builder.Len()

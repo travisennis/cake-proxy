@@ -186,6 +186,39 @@ func TestAnalyzeChatRefusalOutputText(t *testing.T) {
 	}
 }
 
+func TestAnalyzeResponsesOutputFallback(t *testing.T) {
+	body := capture.FromBytes([]byte(`{
+		"model": "gpt-5",
+		"status": "completed",
+		"output_text": "Hello"
+	}`))
+	if got := Analyze(APIResponses, body, nil).OutputText; got != "Hello" {
+		t.Fatalf("output_text fallback = %q", got)
+	}
+
+	stream := NewStreamAnalyzer(APIResponses)
+	meaningful := stream.Observe(capture.Event{
+		Name: "response.completed",
+		Data: map[string]any{
+			"type": "response.completed",
+			"response": map[string]any{
+				"status": "completed",
+				"output": []any{map[string]any{
+					"type":    "message",
+					"role":    "assistant",
+					"content": []any{map[string]any{"type": "output_text", "text": "Recovered"}},
+				}},
+			},
+		},
+	})
+	if !meaningful {
+		t.Fatal("terminal response output was not treated as meaningful output")
+	}
+	if got := stream.Analysis().OutputText; got != "Recovered" {
+		t.Fatalf("terminal response output = %q", got)
+	}
+}
+
 func TestAnalyzeCacheUsagePresence(t *testing.T) {
 	type cacheCase struct {
 		name   string
