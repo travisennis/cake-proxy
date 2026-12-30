@@ -354,6 +354,7 @@ func (s *Store) load() error {
 		return err
 	}
 	loaded := make([]*Exchange, 0, len(entries))
+	indexByID := make(map[string]int, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
@@ -364,6 +365,14 @@ func (s *Store) load() error {
 			s.log.Warn("load exchange", "path", path, "error", err)
 			continue
 		}
+		if index, exists := indexByID[record.ID]; exists {
+			s.log.Warn("load exchange: duplicate id", "id", record.ID, "path", path)
+			if record.StartedAt.After(loaded[index].StartedAt) {
+				loaded[index] = &record
+			}
+			continue
+		}
+		indexByID[record.ID] = len(loaded)
 		loaded = append(loaded, &record)
 	}
 	sort.Slice(loaded, func(i, j int) bool {

@@ -465,6 +465,33 @@ func TestStoreClearDuringRequest(t *testing.T) {
 	}
 }
 
+func TestStoreLoadDeduplicatesIDs(t *testing.T) {
+	dir := t.TempDir()
+	exchanges := filepath.Join(dir, "exchanges")
+	base := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+	writeTestRecord(t, filepath.Join(exchanges, "a.json"), Exchange{
+		ID: "dup", StartedAt: base, State: StateComplete, OutputText: "older",
+	})
+	writeTestRecord(t, filepath.Join(exchanges, "b.json"), Exchange{
+		ID: "dup", StartedAt: base.Add(time.Minute), State: StateComplete, OutputText: "newer",
+	})
+	writeTestRecord(t, filepath.Join(exchanges, "c.json"), Exchange{
+		ID: "other", StartedAt: base.Add(2 * time.Minute), State: StateComplete,
+	})
+
+	store := testStore(t, dir, 2)
+	if got := store.Count(); got != 2 {
+		t.Fatalf("count = %d, want 2", got)
+	}
+	record, ok := store.Get("dup")
+	if !ok || record.OutputText != "newer" {
+		t.Fatalf("dup = %#v, %v", record, ok)
+	}
+	if _, ok := store.Get("other"); !ok {
+		t.Fatal("other exchange was lost during deduplication")
+	}
+}
+
 func TestStoreRetentionIncludesInterrupted(t *testing.T) {
 	dir := t.TempDir()
 	store := testStore(t, dir, 1)
