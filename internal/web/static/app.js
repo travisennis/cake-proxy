@@ -1058,7 +1058,12 @@ function chatMessageCard(message) {
     );
   }
   const meta = [message.name, message.tool_call_id].filter(Boolean).join(' · ');
-  const content = message.refusal ? [message.content, message.refusal].filter(Boolean) : message.content;
+  let content = message.content;
+  if (message.refusal) {
+    const parts = Array.isArray(content) ? [...content] : content ? [content] : [];
+    parts.push({ type: 'refusal', refusal: message.refusal });
+    content = parts;
+  }
   return messageCard(message.role || 'message', content, extras, meta);
 }
 
